@@ -1,12 +1,7 @@
 {
-  "default": [
-    { "name": "Gold Map",  "image": "" },
-    { "name": "Green Map", "image": "" },
-    { "name": "Pink Map",  "image": "" }
-  ],
-  "wingman": [
-    { "name": "Gold Map",  "image": "" },
-    { "name": "Green Map", "image": "" },
-    { "name": "Pink Map",  "image": "" }
+  "maps": [
+    { "name": "Gold Map",  "https://imgur.com/u4Dp6D3": "" },
+    { "name": "Green Map", "https://imgur.com/lfym23i": "" },
+    { "name": "Pink Map",  "https://imgur.com/DnNubpl": "" }
   ]
 }
