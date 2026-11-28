@@ -345,19 +345,6 @@ async def move_teams_to_voice(guild, team_a_tuples, team_b_tuples):
     return moved, notes
 
 
-async def auto_move_teams(channel, team_a_tuples, team_b_tuples):
-    """Best-effort auto-move right after a match locks in; posts a short summary to the channel."""
-    guild = getattr(channel, "guild", None)
-    moved, notes = await move_teams_to_voice(guild, team_a_tuples, team_b_tuples)
-    if moved:
-        msg = f"🔊 Moved {moved} player(s) into `{TEAM_A_VC_NAME}` / `{TEAM_B_VC_NAME}`."
-        if notes:
-            msg += "\n" + "\n".join(f"- {n}" for n in notes)
-        await channel.send(msg)
-    elif notes:
-        await channel.send("🔇 Couldn't auto-move anyone to voice:\n" + "\n".join(f"- {n}" for n in notes))
-
-
 async def return_to_lobby_voice(guild, player_tuples):
     """
     Moves match players who are still in a team voice channel back to the lobby channel.
@@ -627,7 +614,6 @@ async def launch_fixed_match(channel, lobby: FixedMatchLobby):
     team_b_tuples = [(uid, name) for uid, name, _ in team_b_data]
     result_view = MatchResultView(lobby, team_a_tuples, team_b_tuples, team_a_data, team_b_data)
     await channel.send(embed=embed, view=result_view)
-    await auto_move_teams(channel, team_a_tuples, team_b_tuples)
 
 
 # ---------------------------------------------------------------------------
@@ -786,7 +772,6 @@ class EloMatchView(discord.ui.View):
         team_b_tuples = [(uid, name) for uid, name, _ in team_b_data]
         result_view = MatchResultView(self.lobby, team_a_tuples, team_b_tuples, team_a_data, team_b_data)
         await channel.send(content="⚔️ Lobby locked — teams balanced by ELO.", embed=embed, view=result_view)
-        await auto_move_teams(channel, team_a_tuples, team_b_tuples)
 
 
 # ---------------------------------------------------------------------------
