@@ -1,7 +1,7 @@
 {
   "maps": [
-    { "name": "Gold Map",  "https://imgur.com/u4Dp6D3": "" },
-    { "name": "Green Map", "https://imgur.com/lfym23i": "" },
-    { "name": "Pink Map",  "https://imgur.com/DnNubpl": "" }
+    { "name": "Gold Map",  "image": "https://i.imgur.com/u4Dp6D3.png" },
+    { "name": "Green Map", "image": "https://i.imgur.com/lfym23i.png" },
+    { "name": "Pink Map",  "image": "https://i.imgur.com/DnNubpl.png" }
   ]
 }
