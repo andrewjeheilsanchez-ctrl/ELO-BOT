@@ -1,16 +1,12 @@
 {
   "default": [
-    { "name": "Dust II", "image": "https://static.wikia.nocookie.net/cswikia/images/0/0c/Csgo_dust2.png" },
-    { "name": "Mirage", "image": "https://static.wikia.nocookie.net/cswikia/images/5/5d/Csgo_mirage.png" },
-    { "name": "Inferno", "image": "https://static.wikia.nocookie.net/cswikia/images/3/3a/Csgo_inferno.png" },
-    { "name": "Nuke", "image": "https://static.wikia.nocookie.net/cswikia/images/9/9a/Csgo_nuke.png" },
-    { "name": "Ancient", "image": "https://static.wikia.nocookie.net/cswikia/images/0/0e/De_ancient.png" },
-    { "name": "Vertigo", "image": "https://static.wikia.nocookie.net/cswikia/images/6/6c/Csgo_vertigo.png" },
-    { "name": "Anubis", "image": "https://static.wikia.nocookie.net/cswikia/images/7/7a/De_anubis.png" }
+    { "name": "Gold Map",  "image": "" },
+    { "name": "Green Map", "image": "" },
+    { "name": "Pink Map",  "image": "" }
   ],
   "wingman": [
-    { "name": "Inferno", "image": "https://static.wikia.nocookie.net/cswikia/images/3/3a/Csgo_inferno.png" },
-    { "name": "Vertigo", "image": "https://static.wikia.nocookie.net/cswikia/images/6/6c/Csgo_vertigo.png" },
-    { "name": "Nuke", "image": "https://static.wikia.nocookie.net/cswikia/images/9/9a/Csgo_nuke.png" }
+    { "name": "Gold Map",  "image": "" },
+    { "name": "Green Map", "image": "" },
+    { "name": "Pink Map",  "image": "" }
   ]
 }
