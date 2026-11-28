@@ -2,7 +2,6 @@ import os
 import json
 import random
 import sqlite3
-import asyncio
 from datetime import datetime, timezone
 
 import discord
@@ -26,44 +25,23 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 
 # ---------------------------------------------------------------------------
-# Map pools
+# Maps — single flat list, fully random picks
 # ---------------------------------------------------------------------------
 
 def load_maps():
     with open(MAPS_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+        return json.load(f)["maps"]
 
-MAP_POOLS = load_maps()
-DEFAULT_POOL = "default"
-
-
-def get_pool(name: str):
-    if name not in MAP_POOLS:
-        raise ValueError(f"No map pool named '{name}'. Available: {', '.join(MAP_POOLS.keys())}")
-    return MAP_POOLS[name]
+MAPS = load_maps()
 
 
-def pick_random_map(pool_name: str) -> dict:
-    pool = get_pool(pool_name)
-    return random.choice(pool)
+def pick_random_map() -> dict:
+    return random.choice(MAPS)
 
 
-async def pool_autocomplete(interaction: discord.Interaction, current: str):
-    return [
-        app_commands.Choice(name=name, value=name)
-        for name in MAP_POOLS.keys()
-        if current.lower() in name.lower()
-    ][:25]
-
-
-SIZE_CHOICES = [
-    app_commands.Choice(name="1v1", value=1),
-    app_commands.Choice(name="2v2", value=2),
-    app_commands.Choice(name="3v3", value=3),
-    app_commands.Choice(name="4v4", value=4),
-    app_commands.Choice(name="5v5", value=5),
-    app_commands.Choice(name="6v6", value=6),
-]
+def pick_random_candidates(count: int = 4) -> list:
+    count = max(2, min(count, len(MAPS)))
+    return random.sample(MAPS, count)
 
 
 # ---------------------------------------------------------------------------
@@ -137,16 +115,6 @@ def update_team_elo(team_a, team_b, team_a_won: bool):
     return results
 
 
-def get_leaderboard(limit: int = 10):
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.execute(
-        "SELECT username, elo, wins, losses FROM players ORDER BY elo DESC LIMIT ?", (limit,)
-    )
-    rows = cur.fetchall()
-    conn.close()
-    return rows
-
-
 def update_elo_1v1(winner_id, winner_name, loser_id, loser_name):
     w = get_or_create_player(winner_id, winner_name)
     l = get_or_create_player(loser_id, loser_name)
@@ -161,8 +129,18 @@ def update_elo_1v1(winner_id, winner_name, loser_id, loser_name):
     return (w["elo"], new_w), (l["elo"], new_l)
 
 
+def get_leaderboard(limit: int = 10):
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.execute(
+        "SELECT username, elo, wins, losses FROM players ORDER BY elo DESC LIMIT ?", (limit,)
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
 # ---------------------------------------------------------------------------
-# Map vote view (used for open /mapvote command)
+# Map vote view
 # ---------------------------------------------------------------------------
 
 class MapVoteView(discord.ui.View):
@@ -229,29 +207,25 @@ class MapVoteButton(discord.ui.Button):
 
 
 # ---------------------------------------------------------------------------
-# Fixed match — host pre-assigns players to teams, map is random on start
+# Fixed match
 # ---------------------------------------------------------------------------
 
 class FixedMatchLobby:
-    def __init__(self, size: int, host_id: int, pool: str):
+    def __init__(self, size: int, host_id: int):
         self.size = size
         self.host_id = host_id
-        self.pool = pool
         self.team_a: list[int] = []
         self.team_b: list[int] = []
         self.player_names: dict[int, str] = {}
         self.map_choice: dict | None = None
 
-    def embed(self, guild: discord.Guild | None = None):
-        embed = discord.Embed(
-            title=f"📋 Fixed Match — {self.size}v{self.size} ({self.pool} pool)",
-            color=discord.Color.teal(),
-        )
+    def embed(self):
+        embed = discord.Embed(title=f"📋 Fixed Match — {self.size}v{self.size}", color=discord.Color.teal())
         a_names = "\n".join(f"<@{uid}>" for uid in self.team_a) or "_empty_"
         b_names = "\n".join(f"<@{uid}>" for uid in self.team_b) or "_empty_"
         embed.add_field(name=f"Team A ({len(self.team_a)}/{self.size})", value=a_names, inline=True)
         embed.add_field(name=f"Team B ({len(self.team_b)}/{self.size})", value=b_names, inline=True)
-        embed.set_footer(text="Host: add players with the buttons or /match fixed add. Force Start when ready.")
+        embed.set_footer(text="Join a team below. Host hits Force Start when ready — map is picked randomly.")
         return embed
 
 
@@ -261,7 +235,7 @@ class FixedMatchView(discord.ui.View):
         self.lobby = lobby
 
     async def refresh(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(embed=self.lobby.embed(interaction.guild), view=self)
+        await interaction.response.edit_message(embed=self.lobby.embed(), view=self)
 
     def all_in(self, uid):
         return uid in self.lobby.team_a or uid in self.lobby.team_b
@@ -307,17 +281,15 @@ class FixedMatchView(discord.ui.View):
             await interaction.response.send_message("Both teams need at least one player.", ephemeral=True); return
         for item in self.children:
             item.disabled = True
-        await interaction.response.edit_message(embed=self.lobby.embed(interaction.guild), view=self)
-        await launch_fixed_match(interaction.channel, self.lobby, interaction.guild)
+        await interaction.response.edit_message(embed=self.lobby.embed(), view=self)
+        await launch_fixed_match(interaction.channel, self.lobby)
 
 
-async def launch_fixed_match(channel, lobby: FixedMatchLobby, guild: discord.Guild):
-    chosen = pick_random_map(lobby.pool)
+async def launch_fixed_match(channel, lobby: FixedMatchLobby):
+    chosen = pick_random_map()
     lobby.map_choice = chosen
-
     a_mentions = " ".join(f"<@{uid}>" for uid in lobby.team_a)
     b_mentions = " ".join(f"<@{uid}>" for uid in lobby.team_b)
-
     embed = discord.Embed(
         title=f"🗺️ Map Selected: {chosen['name']}",
         description=f"**Team A:** {a_mentions}\n**Team B:** {b_mentions}\n\nReport the result below when done.",
@@ -325,22 +297,19 @@ async def launch_fixed_match(channel, lobby: FixedMatchLobby, guild: discord.Gui
     )
     if chosen.get("image"):
         embed.set_image(url=chosen["image"])
-
     team_a_data = [(uid, lobby.player_names.get(uid, str(uid))) for uid in lobby.team_a]
     team_b_data = [(uid, lobby.player_names.get(uid, str(uid))) for uid in lobby.team_b]
-    result_view = TeamResultView(lobby, team_a_data, team_b_data)
-    await channel.send(embed=embed, view=result_view)
+    await channel.send(embed=embed, view=TeamResultView(lobby, team_a_data, team_b_data))
 
 
 # ---------------------------------------------------------------------------
-# Random match — bot randomly splits the player pool into two teams
+# Random match
 # ---------------------------------------------------------------------------
 
 class RandomMatchLobby:
-    def __init__(self, size: int, host_id: int, pool: str):
+    def __init__(self, size: int, host_id: int):
         self.size = size
         self.host_id = host_id
-        self.pool = pool
         self.players: list[int] = []
         self.player_names: dict[int, str] = {}
         self.map_choice: dict | None = None
@@ -349,17 +318,10 @@ class RandomMatchLobby:
         return self.size * 2
 
     def embed(self):
-        embed = discord.Embed(
-            title=f"🎲 Random Match — {self.size}v{self.size} ({self.pool} pool)",
-            color=discord.Color.orange(),
-        )
+        embed = discord.Embed(title=f"🎲 Random Match — {self.size}v{self.size}", color=discord.Color.orange())
         names = "\n".join(f"<@{uid}>" for uid in self.players) or "_no players yet_"
-        embed.add_field(
-            name=f"Players ({len(self.players)}/{self.total_needed()})",
-            value=names,
-            inline=False,
-        )
-        embed.set_footer(text="Join below. Host force-starts when enough players are in — teams get randomized.")
+        embed.add_field(name=f"Players ({len(self.players)}/{self.total_needed()})", value=names, inline=False)
+        embed.set_footer(text="Join below. Host randomizes teams and picks map when ready.")
         return embed
 
 
@@ -408,16 +370,10 @@ async def launch_random_match(channel, lobby: RandomMatchLobby):
     half = len(pool) // 2
     team_a_ids = pool[:half]
     team_b_ids = pool[half:]
-
-    chosen = pick_random_map(lobby.pool)
+    chosen = pick_random_map()
     lobby.map_choice = chosen
-
-    team_a_data = [(uid, lobby.player_names.get(uid, str(uid))) for uid in team_a_ids]
-    team_b_data = [(uid, lobby.player_names.get(uid, str(uid))) for uid in team_b_ids]
-
     a_mentions = " ".join(f"<@{uid}>" for uid in team_a_ids)
     b_mentions = " ".join(f"<@{uid}>" for uid in team_b_ids)
-
     embed = discord.Embed(
         title=f"🗺️ Map: {chosen['name']} — Teams Randomized",
         description=f"**Team A:** {a_mentions}\n**Team B:** {b_mentions}\n\nReport the result below when done.",
@@ -426,21 +382,19 @@ async def launch_random_match(channel, lobby: RandomMatchLobby):
     if chosen.get("image"):
         embed.set_image(url=chosen["image"])
 
-    # Build a fake lobby object for the result view
-    class _FakeLobby:
-        pass
-    fake = _FakeLobby()
-    fake.map_choice = chosen
-    fake.team_a = team_a_ids
-    fake.team_b = team_b_ids
-    fake.player_names = lobby.player_names
+    class _Lobby:
+        map_choice = chosen
+        team_a = team_a_ids
+        team_b = team_b_ids
+        player_names = lobby.player_names
 
-    result_view = TeamResultView(fake, team_a_data, team_b_data)
-    await channel.send(embed=embed, view=result_view)
+    team_a_data = [(uid, lobby.player_names.get(uid, str(uid))) for uid in team_a_ids]
+    team_b_data = [(uid, lobby.player_names.get(uid, str(uid))) for uid in team_b_ids]
+    await channel.send(embed=embed, view=TeamResultView(_Lobby(), team_a_data, team_b_data))
 
 
 # ---------------------------------------------------------------------------
-# Shared result view for both fixed and random matches
+# Shared result view
 # ---------------------------------------------------------------------------
 
 class TeamResultView(discord.ui.View):
@@ -452,35 +406,24 @@ class TeamResultView(discord.ui.View):
         self.reported = False
 
     def is_participant(self, uid):
-        a_ids = [x[0] for x in self.team_a_data]
-        b_ids = [x[0] for x in self.team_b_data]
-        return uid in a_ids or uid in b_ids
+        return uid in [x[0] for x in self.team_a_data] or uid in [x[0] for x in self.team_b_data]
 
     async def finalize(self, interaction: discord.Interaction, team_a_won: bool):
         if self.reported:
             await interaction.response.send_message("Already reported.", ephemeral=True); return
         if not self.is_participant(interaction.user.id):
             await interaction.response.send_message("Only match participants can report.", ephemeral=True); return
-
         self.reported = True
         for item in self.children:
             item.disabled = True
-
         changes = update_team_elo(self.team_a_data, self.team_b_data, team_a_won)
         winner_label = "Team A" if team_a_won else "Team B"
         map_name = self.lobby.map_choice["name"] if self.lobby.map_choice else "Unknown"
-
         lines = [f"**Winner: {winner_label}** on {map_name}", ""]
         for name, before, after in changes:
             diff = after - before
-            sign = "+" if diff >= 0 else ""
-            lines.append(f"{name}: {before} → **{after}** ({sign}{diff})")
-
-        embed = discord.Embed(
-            title="📊 Match Result",
-            description="\n".join(lines),
-            color=discord.Color.gold(),
-        )
+            lines.append(f"{name}: {before} → **{after}** ({'+' if diff >= 0 else ''}{diff})")
+        embed = discord.Embed(title="📊 Match Result", description="\n".join(lines), color=discord.Color.gold())
         await interaction.response.edit_message(embed=embed, view=self)
 
     @discord.ui.button(label="Team A Won", style=discord.ButtonStyle.blurple)
@@ -495,6 +438,16 @@ class TeamResultView(discord.ui.View):
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
+
+SIZE_CHOICES = [
+    app_commands.Choice(name="1v1", value=1),
+    app_commands.Choice(name="2v2", value=2),
+    app_commands.Choice(name="3v3", value=3),
+    app_commands.Choice(name="4v4", value=4),
+    app_commands.Choice(name="5v5", value=5),
+    app_commands.Choice(name="6v6", value=6),
+]
+
 
 @bot.event
 async def on_ready():
@@ -511,66 +464,45 @@ async def on_ready():
         print(f"Sync failed: {e}")
 
 
-# /mapvote — open vote from pool
-@bot.tree.command(name="mapvote", description="Start a 2-minute map vote from a random pool selection.")
-@app_commands.describe(count="How many maps to vote on (default 4)", pool="Map pool to draw from")
-@app_commands.autocomplete(pool=pool_autocomplete)
-async def mapvote(interaction: discord.Interaction, count: int = 4, pool: str = DEFAULT_POOL):
-    try:
-        map_list = get_pool(pool)
-    except ValueError as e:
-        await interaction.response.send_message(str(e), ephemeral=True); return
-    count = max(2, min(count, len(map_list)))
-    candidates = random.sample(map_list, count)
+@bot.tree.command(name="mapvote", description="Start a 2-minute vote — maps picked randomly.")
+@app_commands.describe(count="How many maps to vote on (default 3)")
+async def mapvote(interaction: discord.Interaction, count: int = 3):
+    candidates = pick_random_candidates(count)
     view = MapVoteView(candidates)
     embed = view.build_embed(view.tally_text())
-    embed.title = f"🗺️ Map Vote — {pool} pool"
+    embed.title = "🗺️ Map Vote — Pick your map!"
     await interaction.response.send_message(embed=embed, view=view)
     view.message = await interaction.original_response()
 
 
-# /randommap — instant random pick
-@bot.tree.command(name="randommap", description="Instantly pick one random map from a pool.")
-@app_commands.describe(pool="Map pool to draw from")
-@app_commands.autocomplete(pool=pool_autocomplete)
-async def randommap(interaction: discord.Interaction, pool: str = DEFAULT_POOL):
-    try:
-        m = pick_random_map(pool)
-    except ValueError as e:
-        await interaction.response.send_message(str(e), ephemeral=True); return
-    embed = discord.Embed(title=f"🎲 Random map ({pool}): {m['name']}", color=discord.Color.orange())
+@bot.tree.command(name="randommap", description="Instantly pick one random map.")
+async def randommap(interaction: discord.Interaction):
+    m = pick_random_map()
+    embed = discord.Embed(title=f"🎲 Random Map: {m['name']}", color=discord.Color.orange())
     if m.get("image"):
         embed.set_image(url=m["image"])
     await interaction.response.send_message(embed=embed)
 
 
-# match command group
 match_group = app_commands.Group(name="match", description="Create fixed or random team matches")
 
 
-@match_group.command(name="fixed", description="Create a match where you assign players to teams manually.")
-@app_commands.describe(size="Players per team (1–6)", pool="Map pool for this match")
+@match_group.command(name="fixed", description="Assign players to teams manually — map picked randomly on start.")
+@app_commands.describe(size="Players per team (1–6)")
 @app_commands.choices(size=SIZE_CHOICES)
-@app_commands.autocomplete(pool=pool_autocomplete)
-async def match_fixed(interaction: discord.Interaction, size: app_commands.Choice[int], pool: str = DEFAULT_POOL):
-    if pool not in MAP_POOLS:
-        await interaction.response.send_message(f"No pool named '{pool}'.", ephemeral=True); return
-    lobby = FixedMatchLobby(size.value, interaction.user.id, pool)
-    # Host auto-joins Team A
+async def match_fixed(interaction: discord.Interaction, size: app_commands.Choice[int]):
+    lobby = FixedMatchLobby(size.value, interaction.user.id)
     lobby.team_a.append(interaction.user.id)
     lobby.player_names[interaction.user.id] = interaction.user.display_name
     view = FixedMatchView(lobby)
-    await interaction.response.send_message(embed=lobby.embed(interaction.guild), view=view)
+    await interaction.response.send_message(embed=lobby.embed(), view=view)
 
 
-@match_group.command(name="random", description="Create a match where teams are randomized from a queue.")
-@app_commands.describe(size="Players per team (1–6)", pool="Map pool for this match")
+@match_group.command(name="random", description="Everyone joins a queue — teams and map randomized on start.")
+@app_commands.describe(size="Players per team (1–6)")
 @app_commands.choices(size=SIZE_CHOICES)
-@app_commands.autocomplete(pool=pool_autocomplete)
-async def match_random(interaction: discord.Interaction, size: app_commands.Choice[int], pool: str = DEFAULT_POOL):
-    if pool not in MAP_POOLS:
-        await interaction.response.send_message(f"No pool named '{pool}'.", ephemeral=True); return
-    lobby = RandomMatchLobby(size.value, interaction.user.id, pool)
+async def match_random(interaction: discord.Interaction, size: app_commands.Choice[int]):
+    lobby = RandomMatchLobby(size.value, interaction.user.id)
     lobby.players.append(interaction.user.id)
     lobby.player_names[interaction.user.id] = interaction.user.display_name
     view = RandomMatchView(lobby)
@@ -580,49 +512,38 @@ async def match_random(interaction: discord.Interaction, size: app_commands.Choi
 bot.tree.add_command(match_group)
 
 
-# /report — 1v1 result
 @bot.tree.command(name="report", description="Report a 1v1 result to update ELO.")
 @app_commands.describe(winner="Player who won", loser="Player who lost")
 async def report(interaction: discord.Interaction, winner: discord.Member, loser: discord.Member):
     if winner.id == loser.id:
-        await interaction.response.send_message("Winner and loser can't be the same person.", ephemeral=True); return
+        await interaction.response.send_message("Can't be the same person.", ephemeral=True); return
     (w_before, w_after), (l_before, l_after) = update_elo_1v1(
         winner.id, winner.display_name, loser.id, loser.display_name
     )
     embed = discord.Embed(title="📊 Match Reported", color=discord.Color.gold())
-    embed.add_field(
-        name=f"🏆 {winner.display_name}",
-        value=f"{w_before} → **{w_after}** (+{w_after - w_before})",
-        inline=True,
-    )
-    embed.add_field(
-        name=f"💀 {loser.display_name}",
-        value=f"{l_before} → **{l_after}** ({l_after - l_before})",
-        inline=True,
-    )
+    embed.add_field(name=f"🏆 {winner.display_name}", value=f"{w_before} → **{w_after}** (+{w_after - w_before})", inline=True)
+    embed.add_field(name=f"💀 {loser.display_name}", value=f"{l_before} → **{l_after}** ({l_after - l_before})", inline=True)
     await interaction.response.send_message(embed=embed)
 
 
-# /elo — check ELO
 @bot.tree.command(name="elo", description="Check your ELO or someone else's.")
 async def elo(interaction: discord.Interaction, member: discord.Member = None):
     member = member or interaction.user
     p = get_or_create_player(member.id, member.display_name)
+    wr = round(p["wins"] / (p["wins"] + p["losses"]) * 100) if (p["wins"] + p["losses"]) > 0 else 0
     embed = discord.Embed(title=f"{member.display_name}'s ELO", color=discord.Color.blue())
     embed.add_field(name="ELO", value=str(p["elo"]))
     embed.add_field(name="Wins", value=str(p["wins"]))
     embed.add_field(name="Losses", value=str(p["losses"]))
-    wr = round(p["wins"] / (p["wins"] + p["losses"]) * 100) if (p["wins"] + p["losses"]) > 0 else 0
     embed.add_field(name="Win rate", value=f"{wr}%")
     await interaction.response.send_message(embed=embed)
 
 
-# /leaderboard
 @bot.tree.command(name="leaderboard", description="Show the top 10 ELO leaderboard.")
 async def leaderboard(interaction: discord.Interaction):
     rows = get_leaderboard(10)
     if not rows:
-        await interaction.response.send_message("No players yet — report a match with /report or finish a team match."); return
+        await interaction.response.send_message("No players yet — finish a match first."); return
     lines = []
     for i, (username, elo_val, wins, losses) in enumerate(rows, start=1):
         medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"{i}.")
@@ -633,5 +554,3 @@ async def leaderboard(interaction: discord.Interaction):
 
 if __name__ == "__main__":
     if not TOKEN:
-        raise RuntimeError("DISCORD_TOKEN is not set.")
-    bot.run(TOKEN)
