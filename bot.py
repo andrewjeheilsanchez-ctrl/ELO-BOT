@@ -25,7 +25,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 
 # ---------------------------------------------------------------------------
-# Maps — flat list, fully random
+# Maps
 # ---------------------------------------------------------------------------
 
 def load_maps():
@@ -135,6 +135,62 @@ def get_leaderboard(limit: int = 10):
 
 
 # ---------------------------------------------------------------------------
+# Match summary embed builder
+# ---------------------------------------------------------------------------
+
+def build_match_embed(size, team_a_data, team_b_data, chosen_map, rerolls=None):
+    """
+    team_a_data / team_b_data: list of (user_id, username, elo)
+    chosen_map: dict with name and image keys
+    rerolls: list of strings like "PlayerName skipped MapName"
+    """
+    avg_a = sum(e for _, _, e in team_a_data) / len(team_a_data)
+    avg_b = sum(e for _, _, e in team_b_data) / len(team_b_data)
+    delta = abs(round(avg_a - avg_b))
+
+    # Win prediction via ELO expected score
+    pred_a = round(100 / (1 + 10 ** ((avg_b - avg_a) / 400)))
+    pred_b = 100 - pred_a
+
+    # Team rosters
+    a_lines = "\n".join(f"<@{uid}> {elo}" for uid, _, elo in team_a_data)
+    b_lines = "\n".join(f"<@{uid}> {elo}" for uid, _, elo in team_b_data)
+
+    embed = discord.Embed(
+        title=f"🎮 {size}v{size} Match",
+        color=discord.Color.blurple(),
+    )
+
+    embed.add_field(name="🟦 Team A", value=a_lines, inline=True)
+    embed.add_field(name="🟥 Team B", value=b_lines, inline=True)
+
+    if rerolls:
+        embed.add_field(name="Rerolls", value="\n".join(rerolls), inline=True)
+    else:
+        embed.add_field(name="\u200b", value="\u200b", inline=True)
+
+    embed.add_field(
+        name="Balance",
+        value=f"A **{round(avg_a)}** vs B **{round(avg_b)}** (Δ {delta})",
+        inline=False,
+    )
+    embed.add_field(
+        name="🎯 Prediction",
+        value=f"🟦 Team A **{pred_a}%** · 🟥 Team B **{pred_b}%**",
+        inline=False,
+    )
+    embed.add_field(
+        name="🗺️ Map",
+        value=chosen_map["name"],
+        inline=False,
+    )
+    if chosen_map.get("image"):
+        embed.set_image(url=chosen_map["image"])
+
+    return embed
+
+
+# ---------------------------------------------------------------------------
 # Map vote view
 # ---------------------------------------------------------------------------
 
@@ -213,14 +269,16 @@ class FixedMatchLobby:
         self.team_b = []
         self.player_names = {}
         self.map_choice = None
+        self.rerolls = []
+        self.current_map = None
 
     def embed(self):
         embed = discord.Embed(title=f"📋 Fixed Match — {self.size}v{self.size}", color=discord.Color.teal())
         a_names = "\n".join(f"<@{uid}>" for uid in self.team_a) or "_empty_"
         b_names = "\n".join(f"<@{uid}>" for uid in self.team_b) or "_empty_"
-        embed.add_field(name=f"Team A ({len(self.team_a)}/{self.size})", value=a_names, inline=True)
-        embed.add_field(name=f"Team B ({len(self.team_b)}/{self.size})", value=b_names, inline=True)
-        embed.set_footer(text="Join a team below. Host hits Force Start when ready — map picked randomly.")
+        embed.add_field(name=f"🟦 Team A ({len(self.team_a)}/{self.size})", value=a_names, inline=True)
+        embed.add_field(name=f"🟥 Team B ({len(self.team_b)}/{self.size})", value=b_names, inline=True)
+        embed.set_footer(text="Join a team below. Host hits Force Start when ready.")
         return embed
 
 
@@ -283,18 +341,17 @@ class FixedMatchView(discord.ui.View):
 async def launch_fixed_match(channel, lobby: FixedMatchLobby):
     chosen = pick_random_map()
     lobby.map_choice = chosen
-    a_mentions = " ".join(f"<@{uid}>" for uid in lobby.team_a)
-    b_mentions = " ".join(f"<@{uid}>" for uid in lobby.team_b)
-    embed = discord.Embed(
-        title=f"🗺️ Map Selected: {chosen['name']}",
-        description=f"**Team A:** {a_mentions}\n**Team B:** {b_mentions}\n\nReport the result below when done.",
-        color=discord.Color.dark_gold(),
-    )
-    if chosen.get("image"):
-        embed.set_image(url=chosen["image"])
-    team_a_data = [(uid, lobby.player_names.get(uid, str(uid))) for uid in lobby.team_a]
-    team_b_data = [(uid, lobby.player_names.get(uid, str(uid))) for uid in lobby.team_b]
-    await channel.send(embed=embed, view=TeamResultView(lobby, team_a_data, team_b_data))
+    lobby.current_map = chosen
+
+    team_a_data = [(uid, lobby.player_names.get(uid, str(uid)), get_or_create_player(uid, lobby.player_names.get(uid, str(uid)))["elo"]) for uid in lobby.team_a]
+    team_b_data = [(uid, lobby.player_names.get(uid, str(uid)), get_or_create_player(uid, lobby.player_names.get(uid, str(uid)))["elo"]) for uid in lobby.team_b]
+
+    embed = build_match_embed(lobby.size, team_a_data, team_b_data, chosen, lobby.rerolls or None)
+
+    team_a_tuples = [(uid, name) for uid, name, _ in team_a_data]
+    team_b_tuples = [(uid, name) for uid, name, _ in team_b_data]
+    result_view = MatchResultView(lobby, team_a_tuples, team_b_tuples, team_a_data, team_b_data)
+    await channel.send(embed=embed, view=result_view)
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +365,8 @@ class RandomMatchLobby:
         self.players = []
         self.player_names = {}
         self.map_choice = None
+        self.rerolls = []
+        self.current_map = None
 
     def total_needed(self):
         return self.size * 2
@@ -367,41 +426,72 @@ async def launch_random_match(channel, lobby: RandomMatchLobby):
     team_b_ids = pool[half:]
     chosen = pick_random_map()
     lobby.map_choice = chosen
-    a_mentions = " ".join(f"<@{uid}>" for uid in team_a_ids)
-    b_mentions = " ".join(f"<@{uid}>" for uid in team_b_ids)
-    embed = discord.Embed(
-        title=f"🗺️ Map: {chosen['name']} — Teams Randomized",
-        description=f"**Team A:** {a_mentions}\n**Team B:** {b_mentions}\n\nReport the result below when done.",
-        color=discord.Color.dark_gold(),
-    )
-    if chosen.get("image"):
-        embed.set_image(url=chosen["image"])
+    lobby.current_map = chosen
+
+    team_a_data = [(uid, lobby.player_names.get(uid, str(uid)), get_or_create_player(uid, lobby.player_names.get(uid, str(uid)))["elo"]) for uid in team_a_ids]
+    team_b_data = [(uid, lobby.player_names.get(uid, str(uid)), get_or_create_player(uid, lobby.player_names.get(uid, str(uid)))["elo"]) for uid in team_b_ids]
+
+    embed = build_match_embed(lobby.size, team_a_data, team_b_data, chosen, lobby.rerolls or None)
 
     class _Lobby:
         map_choice = chosen
+        current_map = chosen
         team_a = team_a_ids
         team_b = team_b_ids
         player_names = lobby.player_names
+        rerolls = lobby.rerolls
 
-    team_a_data = [(uid, lobby.player_names.get(uid, str(uid))) for uid in team_a_ids]
-    team_b_data = [(uid, lobby.player_names.get(uid, str(uid))) for uid in team_b_ids]
-    await channel.send(embed=embed, view=TeamResultView(_Lobby(), team_a_data, team_b_data))
+    team_a_tuples = [(uid, name) for uid, name, _ in team_a_data]
+    team_b_tuples = [(uid, name) for uid, name, _ in team_b_data]
+    result_view = MatchResultView(_Lobby(), team_a_tuples, team_b_tuples, team_a_data, team_b_data)
+    await channel.send(embed=embed, view=result_view)
 
 
 # ---------------------------------------------------------------------------
-# Shared result view
+# Match result view — with Reroll button
 # ---------------------------------------------------------------------------
 
-class TeamResultView(discord.ui.View):
-    def __init__(self, lobby, team_a_data, team_b_data):
+class MatchResultView(discord.ui.View):
+    def __init__(self, lobby, team_a_tuples, team_b_tuples, team_a_data, team_b_data):
         super().__init__(timeout=3600)
         self.lobby = lobby
-        self.team_a_data = team_a_data
+        self.team_a_tuples = team_a_tuples   # (uid, name)
+        self.team_b_tuples = team_b_tuples
+        self.team_a_data = team_a_data       # (uid, name, elo)
         self.team_b_data = team_b_data
         self.reported = False
+        self.reroll_used = set()
 
     def is_participant(self, uid):
-        return uid in [x[0] for x in self.team_a_data] or uid in [x[0] for x in self.team_b_data]
+        return uid in [x[0] for x in self.team_a_tuples] or uid in [x[0] for x in self.team_b_tuples]
+
+    @discord.ui.button(label="🔄 Reroll Map", style=discord.ButtonStyle.gray)
+    async def reroll(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        if not self.is_participant(uid):
+            await interaction.response.send_message("Only match participants can reroll.", ephemeral=True); return
+        if uid in self.reroll_used:
+            await interaction.response.send_message("You already used your reroll.", ephemeral=True); return
+        self.reroll_used.add(uid)
+        old_map = self.lobby.current_map["name"]
+        new_map = pick_random_map()
+        self.lobby.current_map = new_map
+        self.lobby.map_choice = new_map
+        name = interaction.user.display_name
+        if not hasattr(self.lobby, 'rerolls') or self.lobby.rerolls is None:
+            self.lobby.rerolls = []
+        self.lobby.rerolls.append(f"@{name} skipped **{old_map}**")
+        size = len(self.team_a_tuples)
+        embed = build_match_embed(size, self.team_a_data, self.team_b_data, new_map, self.lobby.rerolls)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    @discord.ui.button(label="🟦 Team A Won", style=discord.ButtonStyle.blurple)
+    async def team_a_won(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.finalize(interaction, True)
+
+    @discord.ui.button(label="🟥 Team B Won", style=discord.ButtonStyle.red)
+    async def team_b_won(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.finalize(interaction, False)
 
     async def finalize(self, interaction: discord.Interaction, team_a_won: bool):
         if self.reported:
@@ -411,8 +501,8 @@ class TeamResultView(discord.ui.View):
         self.reported = True
         for item in self.children:
             item.disabled = True
-        changes = update_team_elo(self.team_a_data, self.team_b_data, team_a_won)
-        winner_label = "Team A" if team_a_won else "Team B"
+        changes = update_team_elo(self.team_a_tuples, self.team_b_tuples, team_a_won)
+        winner_label = "🟦 Team A" if team_a_won else "🟥 Team B"
         map_name = self.lobby.map_choice["name"] if self.lobby.map_choice else "Unknown"
         lines = [f"**Winner: {winner_label}** on {map_name}", ""]
         for name, before, after in changes:
@@ -420,14 +510,6 @@ class TeamResultView(discord.ui.View):
             lines.append(f"{name}: {before} → **{after}** ({'+' if diff >= 0 else ''}{diff})")
         embed = discord.Embed(title="📊 Match Result", description="\n".join(lines), color=discord.Color.gold())
         await interaction.response.edit_message(embed=embed, view=self)
-
-    @discord.ui.button(label="Team A Won", style=discord.ButtonStyle.blurple)
-    async def team_a_won(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.finalize(interaction, True)
-
-    @discord.ui.button(label="Team B Won", style=discord.ButtonStyle.red)
-    async def team_b_won(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.finalize(interaction, False)
 
 
 # ---------------------------------------------------------------------------
