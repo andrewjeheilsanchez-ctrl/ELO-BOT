@@ -14,6 +14,7 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = os.getenv("GUILD_ID")
 VOTE_DURATION_SECONDS = 120
+ELOMATCH_DURATION_SECONDS = 120
 STARTING_ELO = 1000
 K_FACTOR = 32
 MAPS_FILE = os.path.join(os.path.dirname(__file__), "maps.json")
@@ -134,6 +135,57 @@ def get_leaderboard(limit: int = 10):
     return rows
 
 
+def resolve_member(guild: discord.Guild, query: str):
+    """Find a guild member by username, display name/nickname, or global name (case-insensitive)."""
+    if guild is None or not query:
+        return None
+    query = query.strip().lstrip("@").lower()
+    if not query:
+        return None
+    # Exact match first (name, nickname, global display name)
+    for member in guild.members:
+        if member.name.lower() == query:
+            return member
+        if member.display_name.lower() == query:
+            return member
+        if member.global_name and member.global_name.lower() == query:
+            return member
+    # Fall back to a unique partial match
+    partial = [
+        m for m in guild.members
+        if query in m.name.lower()
+        or query in m.display_name.lower()
+        or (m.global_name and query in m.global_name.lower())
+    ]
+    if len(partial) == 1:
+        return partial[0]
+    return None
+
+
+def balance_teams_by_elo(players: list) -> tuple:
+    """
+    players: list of dicts with at least 'elo'.
+    Returns (team_a, team_b) with sizes differing by at most 1 and
+    ELO totals balanced as closely as possible (greedy, highest ELO first).
+    """
+    n = len(players)
+    max_a = -(-n // 2)  # ceil(n/2)
+    max_b = n // 2       # floor(n/2)
+    sorted_players = sorted(players, key=lambda p: p["elo"], reverse=True)
+    team_a, team_b = [], []
+    sum_a = sum_b = 0
+    for p in sorted_players:
+        can_a = len(team_a) < max_a
+        can_b = len(team_b) < max_b
+        if can_a and (not can_b or sum_a <= sum_b):
+            team_a.append(p)
+            sum_a += p["elo"]
+        else:
+            team_b.append(p)
+            sum_b += p["elo"]
+    return team_a, team_b
+
+
 # ---------------------------------------------------------------------------
 # Match summary embed builder
 # ---------------------------------------------------------------------------
@@ -167,7 +219,7 @@ def build_match_embed(size, team_a_data, team_b_data, chosen_map, rerolls=None):
     if rerolls:
         embed.add_field(name="Rerolls", value="\n".join(rerolls), inline=True)
     else:
-        embed.add_field(name="\u200b", value="\u200b", inline=True)
+        embed.add_field(name="​", value="​", inline=True)
 
     embed.add_field(
         name="Balance",
@@ -271,6 +323,7 @@ class FixedMatchLobby:
         self.map_choice = None
         self.rerolls = []
         self.current_map = None
+        self.cancelled = False
 
     def embed(self):
         embed = discord.Embed(title=f"📋 Fixed Match — {self.size}v{self.size}", color=discord.Color.teal())
@@ -337,6 +390,21 @@ class FixedMatchView(discord.ui.View):
         await interaction.response.edit_message(embed=self.lobby.embed(), view=self)
         await launch_fixed_match(interaction.channel, self.lobby)
 
+    @discord.ui.button(label="🛑 Cancel Match", style=discord.ButtonStyle.danger, row=2)
+    async def cancel_match(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.lobby.host_id:
+            await interaction.response.send_message("Only the host can cancel.", ephemeral=True); return
+        self.lobby.cancelled = True
+        self.stop()
+        for item in self.children:
+            item.disabled = True
+        embed = discord.Embed(
+            title=f"🛑 Fixed Match Cancelled — {self.lobby.size}v{self.lobby.size}",
+            description="The host cancelled this match before it started.",
+            color=discord.Color.red(),
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
+
 
 async def launch_fixed_match(channel, lobby: FixedMatchLobby):
     chosen = pick_random_map()
@@ -355,100 +423,167 @@ async def launch_fixed_match(channel, lobby: FixedMatchLobby):
 
 
 # ---------------------------------------------------------------------------
-# Random match
+# ELO match — add players by name, auto-balance by ELO, auto-start at 2 minutes
 # ---------------------------------------------------------------------------
 
-class RandomMatchLobby:
+class EloMatchLobby:
     def __init__(self, size: int, host_id: int):
         self.size = size
         self.host_id = host_id
-        self.players = []
-        self.player_names = {}
+        self.players = []  # list of {"user_id", "username", "elo"}
         self.map_choice = None
         self.rerolls = []
         self.current_map = None
+        self.started = False
+        self.cancelled = False
+        self.close_timestamp = int(datetime.now(timezone.utc).timestamp()) + ELOMATCH_DURATION_SECONDS
 
     def total_needed(self):
         return self.size * 2
 
+    def has_player(self, user_id: int) -> bool:
+        return any(p["user_id"] == user_id for p in self.players)
+
     def embed(self):
-        embed = discord.Embed(title=f"🎲 Random Match — {self.size}v{self.size}", color=discord.Color.orange())
-        names = "\n".join(f"<@{uid}>" for uid in self.players) or "_no players yet_"
-        embed.add_field(name=f"Players ({len(self.players)}/{self.total_needed()})", value=names, inline=False)
-        embed.set_footer(text="Join below. Host randomizes teams and picks map when ready.")
+        embed = discord.Embed(title=f"⚔️ ELO Match — {self.size}v{self.size}", color=discord.Color.dark_gold())
+        if self.players:
+            lines = "\n".join(f"**{p['username']}** — {p['elo']} ELO" for p in self.players)
+        else:
+            lines = "_no players yet — use Add Player_"
+        embed.add_field(name=f"Players ({len(self.players)}/{self.total_needed()})", value=lines, inline=False)
+        embed.description = (
+            f"Teams auto-balance by ELO and the map locks in <t:{self.close_timestamp}:R> "
+            f"(or sooner once the lobby fills)."
+        )
+        embed.set_footer(text="Add Player works by Discord username or server nickname.")
         return embed
 
 
-class RandomMatchView(discord.ui.View):
-    def __init__(self, lobby: RandomMatchLobby):
-        super().__init__(timeout=600)
-        self.lobby = lobby
+class AddPlayerModal(discord.ui.Modal, title="Add Player"):
+    name_input = discord.ui.TextInput(
+        label="Username or nickname",
+        placeholder="e.g. Shadow",
+        max_length=100,
+    )
 
-    async def refresh(self, interaction: discord.Interaction):
+    def __init__(self, view: "EloMatchView"):
+        super().__init__()
+        self.view_ref = view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.view_ref.handle_add_player(interaction, str(self.name_input.value))
+
+
+class EloMatchView(discord.ui.View):
+    def __init__(self, lobby: EloMatchLobby):
+        super().__init__(timeout=ELOMATCH_DURATION_SECONDS)
+        self.lobby = lobby
+        self.message = None
+
+    def _closed(self) -> bool:
+        return self.lobby.started or self.lobby.cancelled
+
+    @discord.ui.button(label="➕ Add Player", style=discord.ButtonStyle.blurple)
+    async def add_player(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self._closed():
+            await interaction.response.send_message("This match is already closed.", ephemeral=True); return
+        if len(self.lobby.players) >= self.lobby.total_needed():
+            await interaction.response.send_message("Lobby is full.", ephemeral=True); return
+        await interaction.response.send_modal(AddPlayerModal(self))
+
+    async def handle_add_player(self, interaction: discord.Interaction, query: str):
+        if self._closed():
+            await interaction.response.send_message("This match is already closed.", ephemeral=True); return
+        if len(self.lobby.players) >= self.lobby.total_needed():
+            await interaction.response.send_message("Lobby is full.", ephemeral=True); return
+
+        member = resolve_member(interaction.guild, query)
+        if member is None:
+            await interaction.response.send_message(
+                f"Couldn't find a unique member matching `{query}`. Try the exact username or nickname.",
+                ephemeral=True,
+            )
+            return
+        if self.lobby.has_player(member.id):
+            await interaction.response.send_message(f"{member.display_name} is already in the lobby.", ephemeral=True)
+            return
+
+        p = get_or_create_player(member.id, member.display_name)
+        self.lobby.players.append({"user_id": member.id, "username": member.display_name, "elo": p["elo"]})
+
         await interaction.response.edit_message(embed=self.lobby.embed(), view=self)
 
-    @discord.ui.button(label="Join Queue", style=discord.ButtonStyle.blurple)
-    async def join(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid = interaction.user.id
-        if uid in self.lobby.players:
-            await interaction.response.send_message("Already in queue.", ephemeral=True); return
         if len(self.lobby.players) >= self.lobby.total_needed():
-            await interaction.response.send_message("Queue is full.", ephemeral=True); return
-        self.lobby.players.append(uid)
-        self.lobby.player_names[uid] = interaction.user.display_name
-        await self.refresh(interaction)
+            self.stop()
+            for item in self.children:
+                item.disabled = True
+            try:
+                await interaction.edit_original_response(embed=self.lobby.embed(), view=self)
+            except discord.HTTPException:
+                pass
+            await self.start_match(interaction.channel)
 
-    @discord.ui.button(label="Leave Queue", style=discord.ButtonStyle.gray)
-    async def leave(self, interaction: discord.Interaction, button: discord.ui.Button):
-        uid = interaction.user.id
-        if uid not in self.lobby.players:
-            await interaction.response.send_message("Not in queue.", ephemeral=True); return
-        self.lobby.players.remove(uid)
-        await self.refresh(interaction)
-
-    @discord.ui.button(label="🎲 Randomize & Start", style=discord.ButtonStyle.green)
-    async def randomize(self, interaction: discord.Interaction, button: discord.ui.Button):
+    @discord.ui.button(label="🛑 Cancel Match", style=discord.ButtonStyle.danger)
+    async def cancel_match(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.lobby.host_id:
-            await interaction.response.send_message("Only the host can start.", ephemeral=True); return
-        if len(self.lobby.players) < 2:
-            await interaction.response.send_message("Need at least 2 players.", ephemeral=True); return
+            await interaction.response.send_message("Only the host can cancel.", ephemeral=True); return
+        if self._closed():
+            await interaction.response.send_message("This match is already closed.", ephemeral=True); return
+        self.lobby.cancelled = True
+        self.stop()
         for item in self.children:
             item.disabled = True
-        await interaction.response.edit_message(embed=self.lobby.embed(), view=self)
-        await launch_random_match(interaction.channel, self.lobby)
+        embed = discord.Embed(
+            title=f"🛑 ELO Match Cancelled — {self.lobby.size}v{self.lobby.size}",
+            description="The host cancelled this match before it started.",
+            color=discord.Color.red(),
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
 
+    async def on_timeout(self):
+        if self._closed():
+            return
+        for item in self.children:
+            item.disabled = True
+        if len(self.lobby.players) < 2:
+            if self.message:
+                embed = discord.Embed(
+                    title=f"🛑 ELO Match Cancelled — {self.lobby.size}v{self.lobby.size}",
+                    description="Not enough players joined before the timer ran out.",
+                    color=discord.Color.red(),
+                )
+                try:
+                    await self.message.edit(embed=embed, view=self)
+                except discord.HTTPException:
+                    pass
+            return
+        if self.message:
+            try:
+                await self.message.edit(embed=self.lobby.embed(), view=self)
+            except discord.HTTPException:
+                pass
+            await self.start_match(self.message.channel)
 
-async def launch_random_match(channel, lobby: RandomMatchLobby):
-    pool = lobby.players[:]
-    random.shuffle(pool)
-    half = len(pool) // 2
-    team_a_ids = pool[:half]
-    team_b_ids = pool[half:]
-    chosen = pick_random_map()
-    lobby.map_choice = chosen
-    lobby.current_map = chosen
+    async def start_match(self, channel):
+        self.lobby.started = True
+        team_a, team_b = balance_teams_by_elo(self.lobby.players)
+        chosen = pick_random_map()
+        self.lobby.map_choice = chosen
+        self.lobby.current_map = chosen
 
-    team_a_data = [(uid, lobby.player_names.get(uid, str(uid)), get_or_create_player(uid, lobby.player_names.get(uid, str(uid)))["elo"]) for uid in team_a_ids]
-    team_b_data = [(uid, lobby.player_names.get(uid, str(uid)), get_or_create_player(uid, lobby.player_names.get(uid, str(uid)))["elo"]) for uid in team_b_ids]
+        team_a_data = [(p["user_id"], p["username"], p["elo"]) for p in team_a]
+        team_b_data = [(p["user_id"], p["username"], p["elo"]) for p in team_b]
 
-    embed = build_match_embed(lobby.size, team_a_data, team_b_data, chosen, lobby.rerolls or None)
+        embed = build_match_embed(self.lobby.size, team_a_data, team_b_data, chosen, None)
 
-    class _Lobby:
-        map_choice = chosen
-        current_map = chosen
-        team_a = team_a_ids
-        team_b = team_b_ids
-        player_names = lobby.player_names
-        rerolls = lobby.rerolls
-
-    team_a_tuples = [(uid, name) for uid, name, _ in team_a_data]
-    team_b_tuples = [(uid, name) for uid, name, _ in team_b_data]
-    result_view = MatchResultView(_Lobby(), team_a_tuples, team_b_tuples, team_a_data, team_b_data)
-    await channel.send(embed=embed, view=result_view)
+        team_a_tuples = [(uid, name) for uid, name, _ in team_a_data]
+        team_b_tuples = [(uid, name) for uid, name, _ in team_b_data]
+        result_view = MatchResultView(self.lobby, team_a_tuples, team_b_tuples, team_a_data, team_b_data)
+        await channel.send(content="⚔️ Lobby locked — teams balanced by ELO.", embed=embed, view=result_view)
 
 
 # ---------------------------------------------------------------------------
-# Match result view — with Reroll button
+# Match result view — with Reroll and Cancel buttons
 # ---------------------------------------------------------------------------
 
 class MatchResultView(discord.ui.View):
@@ -460,6 +595,7 @@ class MatchResultView(discord.ui.View):
         self.team_a_data = team_a_data       # (uid, name, elo)
         self.team_b_data = team_b_data
         self.reported = False
+        self.cancelled = False
         self.reroll_used = set()
 
     def is_participant(self, uid):
@@ -493,9 +629,25 @@ class MatchResultView(discord.ui.View):
     async def team_b_won(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.finalize(interaction, False)
 
+    @discord.ui.button(label="🛑 Cancel Match", style=discord.ButtonStyle.danger, row=1)
+    async def cancel_match(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.reported or self.cancelled:
+            await interaction.response.send_message("This match is already closed.", ephemeral=True); return
+        if not self.is_participant(interaction.user.id):
+            await interaction.response.send_message("Only match participants can cancel.", ephemeral=True); return
+        self.cancelled = True
+        for item in self.children:
+            item.disabled = True
+        embed = discord.Embed(
+            title="🛑 Match Cancelled",
+            description="No result was reported — ELO is unchanged.",
+            color=discord.Color.red(),
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
+
     async def finalize(self, interaction: discord.Interaction, team_a_won: bool):
-        if self.reported:
-            await interaction.response.send_message("Already reported.", ephemeral=True); return
+        if self.reported or self.cancelled:
+            await interaction.response.send_message("This match is already closed.", ephemeral=True); return
         if not self.is_participant(interaction.user.id):
             await interaction.response.send_message("Only match participants can report.", ephemeral=True); return
         self.reported = True
@@ -551,7 +703,7 @@ async def randommap(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed)
 
 
-match_group = app_commands.Group(name="match", description="Create fixed or random team matches")
+match_group = app_commands.Group(name="match", description="Create fixed team matches")
 
 
 @match_group.command(name="fixed", description="Assign players to teams manually — map picked randomly on start.")
@@ -565,18 +717,17 @@ async def match_fixed(interaction: discord.Interaction, size: app_commands.Choic
     await interaction.response.send_message(embed=lobby.embed(), view=view)
 
 
-@match_group.command(name="random", description="Everyone joins a queue — teams and map randomized on start.")
+bot.tree.add_command(match_group)
+
+
+@bot.tree.command(name="elomatch", description="Add players by name — teams auto-balance by ELO, map locks in 2 minutes.")
 @app_commands.describe(size="Players per team (1–6)")
 @app_commands.choices(size=SIZE_CHOICES)
-async def match_random(interaction: discord.Interaction, size: app_commands.Choice[int]):
-    lobby = RandomMatchLobby(size.value, interaction.user.id)
-    lobby.players.append(interaction.user.id)
-    lobby.player_names[interaction.user.id] = interaction.user.display_name
-    view = RandomMatchView(lobby)
+async def elomatch(interaction: discord.Interaction, size: app_commands.Choice[int]):
+    lobby = EloMatchLobby(size.value, interaction.user.id)
+    view = EloMatchView(lobby)
     await interaction.response.send_message(embed=lobby.embed(), view=view)
-
-
-bot.tree.add_command(match_group)
+    view.message = await interaction.original_response()
 
 
 @bot.tree.command(name="report", description="Report a 1v1 result to update ELO.")
