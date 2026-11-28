@@ -20,8 +20,8 @@ K_FACTOR = 32
 MAPS_FILE = os.path.join(os.path.dirname(__file__), "maps.json")
 DB_FILE = os.path.join(os.path.dirname(__file__), "elo.db")
 
-TEAM_A_VC_NAME = "Team-A-VC"
-TEAM_B_VC_NAME = "Team-B-VC"
+TEAM_A_VC_NAME = "TEAM A"
+TEAM_B_VC_NAME = "TEAM B"
 
 intents = discord.Intents.default()
 intents.members = True
