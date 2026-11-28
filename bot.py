@@ -68,6 +68,44 @@ def init_db():
             losses INTEGER NOT NULL DEFAULT 0
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS matches (
+            match_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            reported_at TEXT NOT NULL,
+            reported_by INTEGER,
+            map_name TEXT,
+            winner TEXT,
+            undone INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS match_players (
+            match_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            username TEXT NOT NULL,
+            elo_before INTEGER NOT NULL,
+            elo_after INTEGER NOT NULL,
+            result TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS season_history (
+            season_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ended_at TEXT NOT NULL,
+            label TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS season_results (
+            season_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            username TEXT NOT NULL,
+            final_elo INTEGER NOT NULL,
+            wins INTEGER NOT NULL,
+            losses INTEGER NOT NULL,
+            rank INTEGER NOT NULL
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -86,6 +124,7 @@ def get_or_create_player(user_id: int, username: str):
     return {"user_id": row[0], "username": username, "elo": row[2], "wins": row[3], "losses": row[4]}
 
 def update_team_elo(team_a, team_b, team_a_won: bool):
+    """Returns a list of dicts: user_id, username, elo_before, elo_after, result ('win'/'loss')."""
     players_a = [get_or_create_player(uid, name) for uid, name in team_a]
     players_b = [get_or_create_player(uid, name) for uid, name in team_b]
     avg_a = sum(p["elo"] for p in players_a) / len(players_a)
@@ -98,18 +137,20 @@ def update_team_elo(team_a, team_b, team_a_won: bool):
     conn = sqlite3.connect(DB_FILE)
     for p in players_a:
         new_elo = max(100, round(p["elo"] + K_FACTOR * (score_a - expected_a)))
+        result = "win" if team_a_won else "loss"
         if team_a_won:
             conn.execute("UPDATE players SET elo = ?, wins = wins + 1 WHERE user_id = ?", (new_elo, p["user_id"]))
         else:
             conn.execute("UPDATE players SET elo = ?, losses = losses + 1 WHERE user_id = ?", (new_elo, p["user_id"]))
-        results.append((p["username"], p["elo"], new_elo))
+        results.append({"user_id": p["user_id"], "username": p["username"], "elo_before": p["elo"], "elo_after": new_elo, "result": result})
     for p in players_b:
         new_elo = max(100, round(p["elo"] + K_FACTOR * (score_b - expected_b)))
+        result = "loss" if team_a_won else "win"
         if not team_a_won:
             conn.execute("UPDATE players SET elo = ?, wins = wins + 1 WHERE user_id = ?", (new_elo, p["user_id"]))
         else:
             conn.execute("UPDATE players SET elo = ?, losses = losses + 1 WHERE user_id = ?", (new_elo, p["user_id"]))
-        results.append((p["username"], p["elo"], new_elo))
+        results.append({"user_id": p["user_id"], "username": p["username"], "elo_before": p["elo"], "elo_after": new_elo, "result": result})
     conn.commit()
     conn.close()
     return results
@@ -133,6 +174,98 @@ def get_leaderboard(limit: int = 10):
     rows = cur.fetchall()
     conn.close()
     return rows
+
+
+def record_match(reported_by: int, map_name, winner_label: str, changes: list) -> int:
+    """Logs a reported match and its per-player ELO deltas so it can be rewound later. Returns match_id."""
+    conn = sqlite3.connect(DB_FILE)
+    cur = conn.execute(
+        "INSERT INTO matches (reported_at, reported_by, map_name, winner, undone) VALUES (?, ?, ?, ?, 0)",
+        (datetime.now(timezone.utc).isoformat(), reported_by, map_name, winner_label),
+    )
+    match_id = cur.lastrowid
+    for c in changes:
+        conn.execute(
+            "INSERT INTO match_players (match_id, user_id, username, elo_before, elo_after, result) VALUES (?, ?, ?, ?, ?, ?)",
+            (match_id, c["user_id"], c["username"], c["elo_before"], c["elo_after"], c["result"]),
+        )
+    conn.commit()
+    conn.close()
+    return match_id
+
+
+def get_match_info(match_id: int):
+    """Returns (reported_by, map_name, winner, undone) or None."""
+    conn = sqlite3.connect(DB_FILE)
+    row = conn.execute(
+        "SELECT reported_by, map_name, winner, undone FROM matches WHERE match_id = ?", (match_id,)
+    ).fetchone()
+    conn.close()
+    return row
+
+
+def rewind_match(match_id: int):
+    """
+    Reverts a match's ELO effect on every player who was in it, by subtracting the
+    original delta from each player's CURRENT elo (not resetting to the old value),
+    so later matches aren't clobbered. Decrements wins/losses to match. Marks the
+    match undone so it can't be rewound twice. Returns a list of (username, before, after).
+    """
+    conn = sqlite3.connect(DB_FILE)
+    rows = conn.execute(
+        "SELECT user_id, username, elo_before, elo_after, result FROM match_players WHERE match_id = ?",
+        (match_id,),
+    ).fetchall()
+    results = []
+    for user_id, username, elo_before, elo_after, result in rows:
+        delta = elo_after - elo_before
+        cur_row = conn.execute("SELECT elo FROM players WHERE user_id = ?", (user_id,)).fetchone()
+        current_elo = cur_row[0] if cur_row else STARTING_ELO
+        reverted_elo = max(100, current_elo - delta)
+        if result == "win":
+            conn.execute("UPDATE players SET elo = ?, wins = MAX(wins - 1, 0) WHERE user_id = ?", (reverted_elo, user_id))
+        else:
+            conn.execute("UPDATE players SET elo = ?, losses = MAX(losses - 1, 0) WHERE user_id = ?", (reverted_elo, user_id))
+        results.append((username, current_elo, reverted_elo))
+    conn.execute("UPDATE matches SET undone = 1 WHERE match_id = ?", (match_id,))
+    conn.commit()
+    conn.close()
+    return results
+
+
+def snapshot_and_reset_season(label: str = None):
+    """Saves the current standings as a closed season, then resets every player to starting ELO, 0W/0L."""
+    conn = sqlite3.connect(DB_FILE)
+    rows = conn.execute("SELECT user_id, username, elo, wins, losses FROM players ORDER BY elo DESC").fetchall()
+    cur = conn.execute(
+        "INSERT INTO season_history (ended_at, label) VALUES (?, ?)",
+        (datetime.now(timezone.utc).isoformat(), label),
+    )
+    season_id = cur.lastrowid
+    for rank, (user_id, username, elo_val, wins, losses) in enumerate(rows, start=1):
+        conn.execute(
+            "INSERT INTO season_results (season_id, user_id, username, final_elo, wins, losses, rank) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (season_id, user_id, username, elo_val, wins, losses, rank),
+        )
+    conn.execute("UPDATE players SET elo = ?, wins = 0, losses = 0", (STARTING_ELO,))
+    conn.commit()
+    conn.close()
+    return season_id, rows
+
+
+def get_season_results(season_id: int, limit: int = 10):
+    """Returns ((ended_at, label), rows) or (None, None) if the season doesn't exist."""
+    conn = sqlite3.connect(DB_FILE)
+    info = conn.execute("SELECT ended_at, label FROM season_history WHERE season_id = ?", (season_id,)).fetchone()
+    if info is None:
+        conn.close()
+        return None, None
+    rows = conn.execute(
+        "SELECT username, final_elo, wins, losses, rank FROM season_results WHERE season_id = ? ORDER BY rank LIMIT ?",
+        (season_id, limit),
+    ).fetchall()
+    conn.close()
+    return info, rows
 
 
 def resolve_member(guild: discord.Guild, query: str):
@@ -656,11 +789,13 @@ class MatchResultView(discord.ui.View):
         changes = update_team_elo(self.team_a_tuples, self.team_b_tuples, team_a_won)
         winner_label = "🟦 Team A" if team_a_won else "🟥 Team B"
         map_name = self.lobby.map_choice["name"] if self.lobby.map_choice else "Unknown"
+        match_id = record_match(interaction.user.id, map_name, winner_label, changes)
         lines = [f"**Winner: {winner_label}** on {map_name}", ""]
-        for name, before, after in changes:
-            diff = after - before
-            lines.append(f"{name}: {before} → **{after}** ({'+' if diff >= 0 else ''}{diff})")
+        for c in changes:
+            diff = c["elo_after"] - c["elo_before"]
+            lines.append(f"{c['username']}: {c['elo_before']} → **{c['elo_after']}** ({'+' if diff >= 0 else ''}{diff})")
         embed = discord.Embed(title="📊 Match Result", description="\n".join(lines), color=discord.Color.gold())
+        embed.set_footer(text=f"Match ID {match_id} — /rewindmatch match_id:{match_id} if this needs correcting.")
         await interaction.response.edit_message(embed=embed, view=self)
 
 
@@ -736,9 +871,88 @@ async def report(interaction: discord.Interaction, winner: discord.Member, loser
     if winner.id == loser.id:
         await interaction.response.send_message("Can't be the same person.", ephemeral=True); return
     (w_before, w_after), (l_before, l_after) = update_elo_1v1(winner.id, winner.display_name, loser.id, loser.display_name)
+    changes = [
+        {"user_id": winner.id, "username": winner.display_name, "elo_before": w_before, "elo_after": w_after, "result": "win"},
+        {"user_id": loser.id, "username": loser.display_name, "elo_before": l_before, "elo_after": l_after, "result": "loss"},
+    ]
+    match_id = record_match(interaction.user.id, None, winner.display_name, changes)
     embed = discord.Embed(title="📊 Match Reported", color=discord.Color.gold())
     embed.add_field(name=f"🏆 {winner.display_name}", value=f"{w_before} → **{w_after}** (+{w_after - w_before})", inline=True)
     embed.add_field(name=f"💀 {loser.display_name}", value=f"{l_before} → **{l_after}** ({l_after - l_before})", inline=True)
+    embed.set_footer(text=f"Match ID {match_id} — /rewindmatch match_id:{match_id} if this needs correcting.")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="rewindmatch", description="Undo a match's ELO changes — for a miscalculated or wrongly reported result.")
+@app_commands.describe(match_id="The match ID shown when the result was reported")
+async def rewindmatch(interaction: discord.Interaction, match_id: int):
+    info = get_match_info(match_id)
+    if info is None:
+        await interaction.response.send_message(f"No match found with ID `{match_id}`.", ephemeral=True); return
+    reported_by, map_name, winner, undone = info
+    if undone:
+        await interaction.response.send_message(f"Match `{match_id}` was already rewound.", ephemeral=True); return
+    is_reporter = reported_by is not None and interaction.user.id == reported_by
+    is_mod = interaction.guild is not None and interaction.user.guild_permissions.manage_guild
+    if not (is_reporter or is_mod):
+        await interaction.response.send_message(
+            "Only the person who reported this match or a server moderator (Manage Server) can rewind it.",
+            ephemeral=True,
+        )
+        return
+    changes = rewind_match(match_id)
+    lines = [f"**Match `{match_id}` rewound** — winner was `{winner}` on {map_name or '1v1'}", ""]
+    for username, before, after in changes:
+        diff = after - before
+        lines.append(f"{username}: {before} → **{after}** ({'+' if diff >= 0 else ''}{diff})")
+    embed = discord.Embed(title="⏪ Match Rewound", description="\n".join(lines), color=discord.Color.dark_teal())
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="resetseason", description="Snapshot the leaderboard and reset everyone's ELO to 1000 for a new season.")
+@app_commands.describe(
+    label="Optional label for the season that's ending (e.g. 'November 2026')",
+    confirm="Set true to actually reset — this affects every player on the leaderboard.",
+)
+async def resetseason(interaction: discord.Interaction, label: str = None, confirm: bool = False):
+    if interaction.guild is None or not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message("You need the Manage Server permission to reset the season.", ephemeral=True); return
+    if not confirm:
+        await interaction.response.send_message(
+            f"This saves the current standings, then resets **every player's ELO to {STARTING_ELO}** and clears wins/losses. "
+            "Run again with `confirm:true` to proceed.",
+            ephemeral=True,
+        )
+        return
+    season_id, rows = snapshot_and_reset_season(label)
+    if not rows:
+        await interaction.response.send_message(f"Season `{season_id}` closed with no players on the board. Everyone starts at {STARTING_ELO}.")
+        return
+    lines = []
+    for i, (user_id, username, elo_val, wins, losses) in enumerate(rows[:10], start=1):
+        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"{i}.")
+        lines.append(f"{medal} **{username}** — {elo_val} ELO ({wins}W / {losses}L)")
+    title = f"🏁 Season {season_id} Ended" + (f" — {label}" if label else "")
+    embed = discord.Embed(title=title, description="\n".join(lines), color=discord.Color.dark_purple())
+    embed.set_footer(text=f"All {len(rows)} players reset to {STARTING_ELO} ELO, 0W/0L. View later with /season season_id:{season_id}.")
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="season", description="View a past season's final standings.")
+@app_commands.describe(season_id="The season number to look up")
+async def season(interaction: discord.Interaction, season_id: int):
+    info, rows = get_season_results(season_id)
+    if info is None:
+        await interaction.response.send_message(f"No season `{season_id}` found.", ephemeral=True); return
+    ended_at, label = info
+    if not rows:
+        await interaction.response.send_message(f"Season `{season_id}` has no recorded standings."); return
+    lines = []
+    for username, final_elo, wins, losses, rank in rows:
+        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"{rank}.")
+        lines.append(f"{medal} **{username}** — {final_elo} ELO ({wins}W / {losses}L)")
+    title = f"🏁 Season {season_id} Final Standings" + (f" — {label}" if label else "")
+    embed = discord.Embed(title=title, description="\n".join(lines), color=discord.Color.dark_purple())
     await interaction.response.send_message(embed=embed)
 
 
