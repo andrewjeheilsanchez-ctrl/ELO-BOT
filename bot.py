@@ -25,7 +25,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 
 # ---------------------------------------------------------------------------
-# Maps — single flat list, fully random picks
+# Maps — flat list, fully random
 # ---------------------------------------------------------------------------
 
 def load_maps():
@@ -34,14 +34,22 @@ def load_maps():
 
 MAPS = load_maps()
 
-
 def pick_random_map() -> dict:
     return random.choice(MAPS)
 
-
-def pick_random_candidates(count: int = 4) -> list:
+def pick_random_candidates(count: int = 3) -> list:
     count = max(2, min(count, len(MAPS)))
     return random.sample(MAPS, count)
+
+
+SIZE_CHOICES = [
+    app_commands.Choice(name="1v1", value=1),
+    app_commands.Choice(name="2v2", value=2),
+    app_commands.Choice(name="3v3", value=3),
+    app_commands.Choice(name="4v4", value=4),
+    app_commands.Choice(name="5v5", value=5),
+    app_commands.Choice(name="6v6", value=6),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -62,16 +70,12 @@ def init_db():
     conn.commit()
     conn.close()
 
-
 def get_or_create_player(user_id: int, username: str):
     conn = sqlite3.connect(DB_FILE)
     cur = conn.execute("SELECT user_id, username, elo, wins, losses FROM players WHERE user_id = ?", (user_id,))
     row = cur.fetchone()
     if row is None:
-        conn.execute(
-            "INSERT INTO players (user_id, username, elo, wins, losses) VALUES (?, ?, ?, 0, 0)",
-            (user_id, username, STARTING_ELO),
-        )
+        conn.execute("INSERT INTO players (user_id, username, elo, wins, losses) VALUES (?, ?, ?, 0, 0)", (user_id, username, STARTING_ELO))
         conn.commit()
         row = (user_id, username, STARTING_ELO, 0, 0)
     else:
@@ -80,20 +84,15 @@ def get_or_create_player(user_id: int, username: str):
     conn.close()
     return {"user_id": row[0], "username": username, "elo": row[2], "wins": row[3], "losses": row[4]}
 
-
 def update_team_elo(team_a, team_b, team_a_won: bool):
     players_a = [get_or_create_player(uid, name) for uid, name in team_a]
     players_b = [get_or_create_player(uid, name) for uid, name in team_b]
-
     avg_a = sum(p["elo"] for p in players_a) / len(players_a)
     avg_b = sum(p["elo"] for p in players_b) / len(players_b)
-
     expected_a = 1 / (1 + 10 ** ((avg_b - avg_a) / 400))
     expected_b = 1 - expected_a
-
     score_a = 1 if team_a_won else 0
     score_b = 1 - score_a
-
     results = []
     conn = sqlite3.connect(DB_FILE)
     for p in players_a:
@@ -114,7 +113,6 @@ def update_team_elo(team_a, team_b, team_a_won: bool):
     conn.close()
     return results
 
-
 def update_elo_1v1(winner_id, winner_name, loser_id, loser_name):
     w = get_or_create_player(winner_id, winner_name)
     l = get_or_create_player(loser_id, loser_name)
@@ -128,12 +126,9 @@ def update_elo_1v1(winner_id, winner_name, loser_id, loser_name):
     conn.close()
     return (w["elo"], new_w), (l["elo"], new_l)
 
-
 def get_leaderboard(limit: int = 10):
     conn = sqlite3.connect(DB_FILE)
-    cur = conn.execute(
-        "SELECT username, elo, wins, losses FROM players ORDER BY elo DESC LIMIT ?", (limit,)
-    )
+    cur = conn.execute("SELECT username, elo, wins, losses FROM players ORDER BY elo DESC LIMIT ?", (limit,))
     rows = cur.fetchall()
     conn.close()
     return rows
@@ -214,10 +209,10 @@ class FixedMatchLobby:
     def __init__(self, size: int, host_id: int):
         self.size = size
         self.host_id = host_id
-        self.team_a: list[int] = []
-        self.team_b: list[int] = []
-        self.player_names: dict[int, str] = {}
-        self.map_choice: dict | None = None
+        self.team_a = []
+        self.team_b = []
+        self.player_names = {}
+        self.map_choice = None
 
     def embed(self):
         embed = discord.Embed(title=f"📋 Fixed Match — {self.size}v{self.size}", color=discord.Color.teal())
@@ -225,7 +220,7 @@ class FixedMatchLobby:
         b_names = "\n".join(f"<@{uid}>" for uid in self.team_b) or "_empty_"
         embed.add_field(name=f"Team A ({len(self.team_a)}/{self.size})", value=a_names, inline=True)
         embed.add_field(name=f"Team B ({len(self.team_b)}/{self.size})", value=b_names, inline=True)
-        embed.set_footer(text="Join a team below. Host hits Force Start when ready — map is picked randomly.")
+        embed.set_footer(text="Join a team below. Host hits Force Start when ready — map picked randomly.")
         return embed
 
 
@@ -310,9 +305,9 @@ class RandomMatchLobby:
     def __init__(self, size: int, host_id: int):
         self.size = size
         self.host_id = host_id
-        self.players: list[int] = []
-        self.player_names: dict[int, str] = {}
-        self.map_choice: dict | None = None
+        self.players = []
+        self.player_names = {}
+        self.map_choice = None
 
     def total_needed(self):
         return self.size * 2
@@ -439,16 +434,6 @@ class TeamResultView(discord.ui.View):
 # Commands
 # ---------------------------------------------------------------------------
 
-SIZE_CHOICES = [
-    app_commands.Choice(name="1v1", value=1),
-    app_commands.Choice(name="2v2", value=2),
-    app_commands.Choice(name="3v3", value=3),
-    app_commands.Choice(name="4v4", value=4),
-    app_commands.Choice(name="5v5", value=5),
-    app_commands.Choice(name="6v6", value=6),
-]
-
-
 @bot.event
 async def on_ready():
     init_db()
@@ -517,9 +502,7 @@ bot.tree.add_command(match_group)
 async def report(interaction: discord.Interaction, winner: discord.Member, loser: discord.Member):
     if winner.id == loser.id:
         await interaction.response.send_message("Can't be the same person.", ephemeral=True); return
-    (w_before, w_after), (l_before, l_after) = update_elo_1v1(
-        winner.id, winner.display_name, loser.id, loser.display_name
-    )
+    (w_before, w_after), (l_before, l_after) = update_elo_1v1(winner.id, winner.display_name, loser.id, loser.display_name)
     embed = discord.Embed(title="📊 Match Reported", color=discord.Color.gold())
     embed.add_field(name=f"🏆 {winner.display_name}", value=f"{w_before} → **{w_after}** (+{w_after - w_before})", inline=True)
     embed.add_field(name=f"💀 {loser.display_name}", value=f"{l_before} → **{l_after}** ({l_after - l_before})", inline=True)
@@ -554,3 +537,5 @@ async def leaderboard(interaction: discord.Interaction):
 
 if __name__ == "__main__":
     if not TOKEN:
+        raise RuntimeError("DISCORD_TOKEN is not set.")
+    bot.run(TOKEN)
