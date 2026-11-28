@@ -22,6 +22,7 @@ DB_FILE = os.path.join(os.path.dirname(__file__), "elo.db")
 
 TEAM_A_VC_NAME = "TEAM A"
 TEAM_B_VC_NAME = "TEAM B"
+LOBBY_VC_NAME = "General"
 
 intents = discord.Intents.default()
 intents.members = True
@@ -272,33 +273,6 @@ def get_season_results(season_id: int, limit: int = 10):
     return info, rows
 
 
-def resolve_member(guild: discord.Guild, query: str):
-    """Find a guild member by username, display name/nickname, or global name (case-insensitive)."""
-    if guild is None or not query:
-        return None
-    query = query.strip().lstrip("@").lower()
-    if not query:
-        return None
-    # Exact match first (name, nickname, global display name)
-    for member in guild.members:
-        if member.name.lower() == query:
-            return member
-        if member.display_name.lower() == query:
-            return member
-        if member.global_name and member.global_name.lower() == query:
-            return member
-    # Fall back to a unique partial match
-    partial = [
-        m for m in guild.members
-        if query in m.name.lower()
-        or query in m.display_name.lower()
-        or (m.global_name and query in m.global_name.lower())
-    ]
-    if len(partial) == 1:
-        return partial[0]
-    return None
-
-
 def balance_teams_by_elo(players: list) -> tuple:
     """
     players: list of dicts with at least 'elo'.
@@ -382,6 +356,41 @@ async def auto_move_teams(channel, team_a_tuples, team_b_tuples):
         await channel.send(msg)
     elif notes:
         await channel.send("🔇 Couldn't auto-move anyone to voice:\n" + "\n".join(f"- {n}" for n in notes))
+
+
+async def return_to_lobby_voice(guild, player_tuples):
+    """
+    Moves match players who are still in a team voice channel back to the lobby channel.
+    Players who left voice or moved somewhere else are left alone.
+    Returns (moved_count, notes).
+    """
+    if guild is None:
+        return 0, ["No server context — can't move anyone."]
+
+    lobby_vc = discord.utils.find(
+        lambda c: c.name.lower() == LOBBY_VC_NAME.lower(), guild.voice_channels
+    )
+    if lobby_vc is None:
+        return 0, [f"No voice channel named `{LOBBY_VC_NAME}` found."]
+
+    team_vc_names = {TEAM_A_VC_NAME, TEAM_B_VC_NAME}
+    moved = 0
+    notes = []
+    for uid, name in player_tuples:
+        member = guild.get_member(uid)
+        if member is None or member.voice is None or member.voice.channel is None:
+            notes.append(f"{name} isn't connected to voice — skipped.")
+            continue
+        if member.voice.channel.name not in team_vc_names:
+            continue  # already in General, or deliberately somewhere else
+        try:
+            await member.move_to(lobby_vc, reason="Return to lobby after match")
+            moved += 1
+        except discord.Forbidden:
+            notes.append(f"Missing permission to move {name} — the bot needs **Move Members**.")
+        except discord.HTTPException as e:
+            notes.append(f"Couldn't move {name}: {e}")
+    return moved, notes
 
 
 # ---------------------------------------------------------------------------
@@ -622,7 +631,7 @@ async def launch_fixed_match(channel, lobby: FixedMatchLobby):
 
 
 # ---------------------------------------------------------------------------
-# ELO match — add players by name, auto-balance by ELO, auto-start at 2 minutes
+# ELO match — pick players from a dropdown, auto-balance by ELO, auto-start at 2 minutes
 # ---------------------------------------------------------------------------
 
 class EloMatchLobby:
@@ -648,29 +657,14 @@ class EloMatchLobby:
         if self.players:
             lines = "\n".join(f"**{p['username']}** — {p['elo']} ELO" for p in self.players)
         else:
-            lines = "_no players yet — use Add Player_"
+            lines = "_no players yet — pick them from the menu below_"
         embed.add_field(name=f"Players ({len(self.players)}/{self.total_needed()})", value=lines, inline=False)
         embed.description = (
             f"Teams auto-balance by ELO and the map locks in <t:{self.close_timestamp}:R> "
             f"(or sooner once the lobby fills)."
         )
-        embed.set_footer(text="Add Player works by Discord username or server nickname.")
+        embed.set_footer(text="Select one or more members at once. Type in the menu to search.")
         return embed
-
-
-class AddPlayerModal(discord.ui.Modal, title="Add Player"):
-    name_input = discord.ui.TextInput(
-        label="Username or nickname",
-        placeholder="e.g. Shadow",
-        max_length=100,
-    )
-
-    def __init__(self, view: "EloMatchView"):
-        super().__init__()
-        self.view_ref = view
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await self.view_ref.handle_add_player(interaction, str(self.name_input.value))
 
 
 class EloMatchView(discord.ui.View):
@@ -678,51 +672,64 @@ class EloMatchView(discord.ui.View):
         super().__init__(timeout=ELOMATCH_DURATION_SECONDS)
         self.lobby = lobby
         self.message = None
+        self._sync_player_select()
 
     def _closed(self) -> bool:
         return self.lobby.started or self.lobby.cancelled
 
-    @discord.ui.button(label="➕ Add Player", style=discord.ButtonStyle.blurple)
-    async def add_player(self, interaction: discord.Interaction, button: discord.ui.Button):
+    def _sync_player_select(self):
+        """Caps how many members can be picked at once to the number of open slots."""
+        open_slots = self.lobby.total_needed() - len(self.lobby.players)
+        self.select_players.max_values = max(1, min(25, open_slots))
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="➕ Select players to add...",
+        min_values=1,
+        max_values=1,  # raised in _sync_player_select
+        row=0,
+    )
+    async def select_players(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
+        await self.handle_add_players(interaction, select.values)
+
+    async def handle_add_players(self, interaction: discord.Interaction, members: list):
         if self._closed():
             await interaction.response.send_message("This match is already closed.", ephemeral=True); return
-        if len(self.lobby.players) >= self.lobby.total_needed():
-            await interaction.response.send_message("Lobby is full.", ephemeral=True); return
-        await interaction.response.send_modal(AddPlayerModal(self))
 
-    async def handle_add_player(self, interaction: discord.Interaction, query: str):
-        if self._closed():
-            await interaction.response.send_message("This match is already closed.", ephemeral=True); return
-        if len(self.lobby.players) >= self.lobby.total_needed():
-            await interaction.response.send_message("Lobby is full.", ephemeral=True); return
+        skipped = []
+        added = 0
+        for member in members:
+            if member.bot:
+                skipped.append(f"{member.display_name} is a bot.")
+            elif not isinstance(member, discord.Member):
+                skipped.append(f"{member.display_name} isn't in this server.")
+            elif self.lobby.has_player(member.id):
+                skipped.append(f"{member.display_name} is already in the lobby.")
+            elif len(self.lobby.players) >= self.lobby.total_needed():
+                skipped.append(f"{member.display_name} didn't fit — lobby is full.")
+            else:
+                p = get_or_create_player(member.id, member.display_name)
+                self.lobby.players.append({"user_id": member.id, "username": member.display_name, "elo": p["elo"]})
+                added += 1
 
-        member = resolve_member(interaction.guild, query)
-        if member is None:
-            await interaction.response.send_message(
-                f"Couldn't find a unique member matching `{query}`. Try the exact username or nickname.",
-                ephemeral=True,
-            )
-            return
-        if self.lobby.has_player(member.id):
-            await interaction.response.send_message(f"{member.display_name} is already in the lobby.", ephemeral=True)
-            return
-
-        p = get_or_create_player(member.id, member.display_name)
-        self.lobby.players.append({"user_id": member.id, "username": member.display_name, "elo": p["elo"]})
-
-        await interaction.response.edit_message(embed=self.lobby.embed(), view=self)
-
-        if len(self.lobby.players) >= self.lobby.total_needed():
+        full = len(self.lobby.players) >= self.lobby.total_needed()
+        if full:
+            # Mark started before any await so a second interaction can't start the match twice.
+            self.lobby.started = True
             self.stop()
             for item in self.children:
                 item.disabled = True
-            try:
-                await interaction.edit_original_response(embed=self.lobby.embed(), view=self)
-            except discord.HTTPException:
-                pass
+        else:
+            self._sync_player_select()
+
+        # Editing the message also clears the menu's previous selection.
+        await interaction.response.edit_message(embed=self.lobby.embed(), view=self)
+        if skipped:
+            await interaction.followup.send("\n".join(f"- {s}" for s in skipped), ephemeral=True)
+        if full:
             await self.start_match(interaction.channel)
 
-    @discord.ui.button(label="🛑 Cancel Match", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="🛑 Cancel Match", style=discord.ButtonStyle.danger, row=1)
     async def cancel_match(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.lobby.host_id:
             await interaction.response.send_message("Only the host can cancel.", ephemeral=True); return
@@ -798,6 +805,12 @@ class MatchResultView(discord.ui.View):
         self.cancelled = False
         self.reroll_used = set()
 
+    def disable_match_buttons(self):
+        """Disables everything except Return to General, which is needed after the match ends."""
+        for item in self.children:
+            if item is not self.return_to_general:
+                item.disabled = True
+
     def is_participant(self, uid):
         return uid in [x[0] for x in self.team_a_tuples] or uid in [x[0] for x in self.team_b_tuples]
 
@@ -847,8 +860,7 @@ class MatchResultView(discord.ui.View):
         if not self.is_participant(interaction.user.id):
             await interaction.response.send_message("Only match participants can cancel.", ephemeral=True); return
         self.cancelled = True
-        for item in self.children:
-            item.disabled = True
+        self.disable_match_buttons()
         embed = discord.Embed(
             title="🛑 Match Cancelled",
             description="No result was reported — ELO is unchanged.",
@@ -856,14 +868,25 @@ class MatchResultView(discord.ui.View):
         )
         await interaction.response.edit_message(embed=embed, view=self)
 
+    @discord.ui.button(label="↩️ Return to General", style=discord.ButtonStyle.secondary, row=1)
+    async def return_to_general(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        if not (self.is_participant(uid) or uid == self.lobby.host_id):
+            await interaction.response.send_message("Only match participants or the host can trigger this.", ephemeral=True); return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        moved, notes = await return_to_lobby_voice(interaction.guild, self.team_a_tuples + self.team_b_tuples)
+        msg = f"Moved {moved} player(s) to `{LOBBY_VC_NAME}`." if moved else "Nobody was moved."
+        if notes:
+            msg += "\n" + "\n".join(f"- {n}" for n in notes)
+        await interaction.followup.send(msg, ephemeral=True)
+
     async def finalize(self, interaction: discord.Interaction, team_a_won: bool):
         if self.reported or self.cancelled:
             await interaction.response.send_message("This match is already closed.", ephemeral=True); return
         if not self.is_participant(interaction.user.id):
             await interaction.response.send_message("Only match participants can report.", ephemeral=True); return
         self.reported = True
-        for item in self.children:
-            item.disabled = True
+        self.disable_match_buttons()
         changes = update_team_elo(self.team_a_tuples, self.team_b_tuples, team_a_won)
         winner_label = "🟦 Team A" if team_a_won else "🟥 Team B"
         map_name = self.lobby.map_choice["name"] if self.lobby.map_choice else "Unknown"
@@ -933,7 +956,7 @@ async def match_fixed(interaction: discord.Interaction, size: app_commands.Choic
 bot.tree.add_command(match_group)
 
 
-@bot.tree.command(name="elomatch", description="Add players by name — teams auto-balance by ELO, map locks in 2 minutes.")
+@bot.tree.command(name="elomatch", description="Pick players from a menu — teams auto-balance by ELO, map locks in 2 minutes.")
 @app_commands.describe(size="Players per team (1–6)")
 @app_commands.choices(size=SIZE_CHOICES)
 async def elomatch(interaction: discord.Interaction, size: app_commands.Choice[int]):
