@@ -20,8 +20,12 @@ K_FACTOR = 32
 MAPS_FILE = os.path.join(os.path.dirname(__file__), "maps.json")
 DB_FILE = os.path.join(os.path.dirname(__file__), "elo.db")
 
+TEAM_A_VC_NAME = "Team-A-VC"
+TEAM_B_VC_NAME = "Team-B-VC"
+
 intents = discord.Intents.default()
 intents.members = True
+intents.voice_states = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 
@@ -319,6 +323,67 @@ def balance_teams_by_elo(players: list) -> tuple:
     return team_a, team_b
 
 
+async def move_teams_to_voice(guild, team_a_tuples, team_b_tuples):
+    """
+    Moves any already-connected players into Team-A-VC / Team-B-VC voice channels.
+    Discord's API can only move a member who is already in SOME voice channel —
+    it can't pull someone into voice who isn't connected at all.
+    team_a_tuples / team_b_tuples: list of (user_id, username).
+    Returns (moved_count, notes) where notes explains anything skipped or failed.
+    """
+    if guild is None:
+        return 0, ["No server context — can't move anyone."]
+
+    vc_a = discord.utils.get(guild.voice_channels, name=TEAM_A_VC_NAME)
+    vc_b = discord.utils.get(guild.voice_channels, name=TEAM_B_VC_NAME)
+    notes = []
+    if vc_a is None:
+        notes.append(f"No voice channel named `{TEAM_A_VC_NAME}` found.")
+    if vc_b is None:
+        notes.append(f"No voice channel named `{TEAM_B_VC_NAME}` found.")
+
+    moved = 0
+
+    async def move_team(team_tuples, channel):
+        nonlocal moved
+        if channel is None:
+            return
+        for uid, name in team_tuples:
+            member = guild.get_member(uid)
+            if member is None:
+                notes.append(f"{name} isn't in this server anymore — skipped.")
+                continue
+            if member.voice is None or member.voice.channel is None:
+                notes.append(f"{name} isn't connected to voice — skipped.")
+                continue
+            if member.voice.channel.id == channel.id:
+                continue  # already there
+            try:
+                await member.move_to(channel, reason="Team voice assignment")
+                moved += 1
+            except discord.Forbidden:
+                notes.append(f"Missing permission to move {name} — the bot needs **Move Members**.")
+            except discord.HTTPException as e:
+                notes.append(f"Couldn't move {name}: {e}")
+
+    await move_team(team_a_tuples, vc_a)
+    await move_team(team_b_tuples, vc_b)
+    return moved, notes
+
+
+async def auto_move_teams(channel, team_a_tuples, team_b_tuples):
+    """Best-effort auto-move right after a match locks in; posts a short summary to the channel."""
+    guild = getattr(channel, "guild", None)
+    moved, notes = await move_teams_to_voice(guild, team_a_tuples, team_b_tuples)
+    if moved:
+        msg = f"🔊 Moved {moved} player(s) into `{TEAM_A_VC_NAME}` / `{TEAM_B_VC_NAME}`."
+        if notes:
+            msg += "\n" + "\n".join(f"- {n}" for n in notes)
+        await channel.send(msg)
+    elif notes:
+        await channel.send("🔇 Couldn't auto-move anyone to voice:\n" + "\n".join(f"- {n}" for n in notes))
+
+
 # ---------------------------------------------------------------------------
 # Match summary embed builder
 # ---------------------------------------------------------------------------
@@ -553,6 +618,7 @@ async def launch_fixed_match(channel, lobby: FixedMatchLobby):
     team_b_tuples = [(uid, name) for uid, name, _ in team_b_data]
     result_view = MatchResultView(lobby, team_a_tuples, team_b_tuples, team_a_data, team_b_data)
     await channel.send(embed=embed, view=result_view)
+    await auto_move_teams(channel, team_a_tuples, team_b_tuples)
 
 
 # ---------------------------------------------------------------------------
@@ -713,6 +779,7 @@ class EloMatchView(discord.ui.View):
         team_b_tuples = [(uid, name) for uid, name, _ in team_b_data]
         result_view = MatchResultView(self.lobby, team_a_tuples, team_b_tuples, team_a_data, team_b_data)
         await channel.send(content="⚔️ Lobby locked — teams balanced by ELO.", embed=embed, view=result_view)
+        await auto_move_teams(channel, team_a_tuples, team_b_tuples)
 
 
 # ---------------------------------------------------------------------------
@@ -761,6 +828,17 @@ class MatchResultView(discord.ui.View):
     @discord.ui.button(label="🟥 Team B Won", style=discord.ButtonStyle.red)
     async def team_b_won(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.finalize(interaction, False)
+
+    @discord.ui.button(label="🔊 Move to VC", style=discord.ButtonStyle.secondary, row=1)
+    async def move_to_vc(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self.is_participant(interaction.user.id):
+            await interaction.response.send_message("Only match participants can trigger this.", ephemeral=True); return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        moved, notes = await move_teams_to_voice(interaction.guild, self.team_a_tuples, self.team_b_tuples)
+        msg = f"Moved {moved} player(s)." if moved else "Nobody was moved."
+        if notes:
+            msg += "\n" + "\n".join(f"- {n}" for n in notes)
+        await interaction.followup.send(msg, ephemeral=True)
 
     @discord.ui.button(label="🛑 Cancel Match", style=discord.ButtonStyle.danger, row=1)
     async def cancel_match(self, interaction: discord.Interaction, button: discord.ui.Button):
