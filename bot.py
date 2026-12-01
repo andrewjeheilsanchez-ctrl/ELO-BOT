@@ -27,7 +27,10 @@ MIN_ODDS = 1.05
 MAX_ODDS = 10.0
 WIN_SCORE = 3  # matches are first to 3
 MAPS_FILE = os.path.join(os.path.dirname(__file__), "maps.json")
-DB_FILE = os.path.join(os.path.dirname(__file__), "elo.db")
+# All ratings, matches and money live in this one file. Set DB_PATH in .env to keep it
+# somewhere that updates don't overwrite. A relative path is relative to this script.
+DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.getenv("DB_PATH") or "elo.db")
+BACKUPS_TO_KEEP = 10
 
 TEAM_A_VC_NAME = "TEAM A"
 TEAM_B_VC_NAME = "TEAM B"
@@ -472,6 +475,31 @@ def claim_daily(user_id: int, now: int):
         return True, now + DAILY_COOLDOWN_SECONDS
     finally:
         conn.close()
+
+
+def backup_db():
+    """Copies the database into a backups folder beside it, keeping the newest few."""
+    if not os.path.exists(DB_FILE):
+        print(f"WARNING: no database at {DB_FILE} — starting empty. If you had ratings, stop the bot and restore elo.db.")
+        return
+    source = sqlite3.connect(DB_FILE)
+    try:
+        # Don't let backups of an empty database push out good ones.
+        has_table = source.execute("SELECT 1 FROM sqlite_master WHERE name = 'players'").fetchone()
+        count = source.execute("SELECT COUNT(*) FROM players").fetchone()[0] if has_table else 0
+        print(f"Database: {DB_FILE} ({count} players)")
+        if not count:
+            return
+        folder = os.path.join(os.path.dirname(DB_FILE), "backups")
+        os.makedirs(folder, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+        target = sqlite3.connect(os.path.join(folder, f"elo-{stamp}.db"))
+        source.backup(target)
+        target.close()
+    finally:
+        source.close()
+    for old in sorted(f for f in os.listdir(folder) if f.startswith("elo-"))[:-BACKUPS_TO_KEEP]:
+        os.remove(os.path.join(folder, old))
 
 
 def get_or_create_player(user_id: int, username: str):
@@ -1585,7 +1613,10 @@ class MatchResultView(discord.ui.View):
 
 @bot.event
 async def setup_hook():
-    # Runs once per launch. Match buttons don't survive a restart, so refund anything left open.
+    # Runs once per launch. Back up before init_db can change anything.
+    os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
+    backup_db()
+    # Match buttons don't survive a restart, so refund anything left open.
     init_db()
     refunded = refund_open_bets()
     if refunded:
