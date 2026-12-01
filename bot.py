@@ -20,8 +20,12 @@ STARTING_ELO = 1000
 K_FACTOR = 32
 STARTING_BALANCE = 50_000
 BET_WINDOW_SECONDS = 180
+WIN_BONUS = 1_000           # paid to every player on the winning team
+DAILY_AMOUNT = 1_000        # /daily
+DAILY_COOLDOWN_SECONDS = 24 * 60 * 60
 MIN_ODDS = 1.05
 MAX_ODDS = 10.0
+WIN_SCORE = 3  # matches are first to 3
 MAPS_FILE = os.path.join(os.path.dirname(__file__), "maps.json")
 DB_FILE = os.path.join(os.path.dirname(__file__), "elo.db")
 
@@ -152,6 +156,44 @@ def init_db():
         )
     """)
     conn.execute("CREATE TABLE IF NOT EXISTS used_maps (name TEXT PRIMARY KEY)")
+    conn.execute("CREATE TABLE IF NOT EXISTS match_rewards (match_id INTEGER NOT NULL, user_id INTEGER NOT NULL, amount INTEGER NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS daily_claims (user_id INTEGER PRIMARY KEY, claimed_at INTEGER NOT NULL)")
+    # Per match size ratings. The `players` table stays as the overall rating.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS ratings (
+            user_id INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            elo INTEGER NOT NULL,
+            wins INTEGER NOT NULL DEFAULT 0,
+            losses INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (user_id, size)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS rating_changes (
+            match_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            elo_before INTEGER NOT NULL,
+            elo_after INTEGER NOT NULL,
+            result TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS season_size_results (
+            season_id INTEGER NOT NULL,
+            size INTEGER NOT NULL,
+            username TEXT NOT NULL,
+            final_elo INTEGER NOT NULL,
+            wins INTEGER NOT NULL,
+            losses INTEGER NOT NULL,
+            rank INTEGER NOT NULL
+        )
+    """)
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(matches)")]
+    for column in ("score_a", "score_b"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE matches ADD COLUMN {column} INTEGER")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS lineups (
             lineup_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -181,8 +223,63 @@ def init_db():
             status TEXT NOT NULL DEFAULT 'open'
         )
     """)
+    # One time only: existing players start each size at their current ELO.
+    if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+        for size in range(1, 7):
+            conn.execute("INSERT OR IGNORE INTO ratings (user_id, size, elo) SELECT user_id, ?, elo FROM players", (size,))
+        conn.execute("PRAGMA user_version = 1")
     conn.commit()
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Per match size ratings
+# ---------------------------------------------------------------------------
+
+def get_size_rating(user_id: int, username: str, size: int) -> dict:
+    get_or_create_player(user_id, username)  # keeps the overall record and username current
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        conn.execute("INSERT OR IGNORE INTO ratings (user_id, size, elo) VALUES (?, ?, ?)", (user_id, size, STARTING_ELO))
+        elo_val, wins, losses = conn.execute(
+            "SELECT elo, wins, losses FROM ratings WHERE user_id = ? AND size = ?", (user_id, size)
+        ).fetchone()
+    conn.close()
+    return {"user_id": user_id, "username": username, "elo": elo_val, "wins": wins, "losses": losses}
+
+
+def update_size_elo(team_a, team_b, team_a_won: bool, size: int) -> list:
+    """Same ELO formula as the overall rating, applied to one match size."""
+    players_a = [get_size_rating(uid, name, size) for uid, name in team_a]
+    players_b = [get_size_rating(uid, name, size) for uid, name in team_b]
+    avg = lambda team: sum(p["elo"] for p in team) / len(team)
+    expected_a = 1 / (1 + 10 ** ((avg(players_b) - avg(players_a)) / 400))
+    changes = []
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        for team, won, expected in ((players_a, team_a_won, expected_a), (players_b, not team_a_won, 1 - expected_a)):
+            for p in team:
+                new_elo = max(100, round(p["elo"] + K_FACTOR * (int(won) - expected)))
+                conn.execute(
+                    "UPDATE ratings SET elo = ?, wins = wins + ?, losses = losses + ? WHERE user_id = ? AND size = ?",
+                    (new_elo, int(won), int(not won), p["user_id"], size),
+                )
+                changes.append({"user_id": p["user_id"], "username": p["username"], "size": size,
+                                "elo_before": p["elo"], "elo_after": new_elo, "result": "win" if won else "loss"})
+    conn.close()
+    return changes
+
+
+def get_size_leaderboard(size: int, limit: int = 10):
+    """Only players who have played this size. limit=-1 returns everyone."""
+    conn = sqlite3.connect(DB_FILE)
+    rows = conn.execute(
+        "SELECT p.username, r.elo, r.wins, r.losses FROM ratings r JOIN players p USING (user_id) "
+        "WHERE r.size = ? AND r.wins + r.losses > 0 ORDER BY r.elo DESC LIMIT ?",
+        (size, limit),
+    ).fetchall()
+    conn.close()
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -329,6 +426,54 @@ def void_match_bets(match_id: int) -> int:
     return len(rows)
 
 
+def pay_match_rewards(match_id: int, winner_ids: list, lost_pool: int = 0) -> dict:
+    """
+    Pays each winning player the win bonus plus an even share of the money lost on bets.
+    Leftover credits from an uneven split go one each to the first players.
+    Returns {user_id: (bonus, share)}.
+    """
+    share, leftover = divmod(lost_pool, len(winner_ids))
+    rewards = {}
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        for i, user_id in enumerate(winner_ids):
+            cut = share + (1 if i < leftover else 0)
+            _ensure_wallet(conn, user_id)
+            conn.execute("UPDATE wallets SET balance = balance + ? WHERE user_id = ?", (WIN_BONUS + cut, user_id))
+            conn.execute("INSERT INTO match_rewards VALUES (?, ?, ?)", (match_id, user_id, WIN_BONUS + cut))
+            rewards[user_id] = (WIN_BONUS, cut)
+    conn.close()
+    return rewards
+
+
+def reverse_match_rewards(match_id: int):
+    """Used by /rewindmatch: takes back the win bonus and pool share."""
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        for user_id, amount in conn.execute(
+            "SELECT user_id, amount FROM match_rewards WHERE match_id = ?", (match_id,)
+        ).fetchall():
+            conn.execute("UPDATE wallets SET balance = balance - ? WHERE user_id = ?", (amount, user_id))
+        conn.execute("DELETE FROM match_rewards WHERE match_id = ?", (match_id,))
+    conn.close()
+
+
+def claim_daily(user_id: int, now: int):
+    """Returns (True, next_claim_time) if paid, or (False, next_claim_time) if still on cooldown."""
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        with conn:
+            row = conn.execute("SELECT claimed_at FROM daily_claims WHERE user_id = ?", (user_id,)).fetchone()
+            if row and now < row[0] + DAILY_COOLDOWN_SECONDS:
+                return False, row[0] + DAILY_COOLDOWN_SECONDS
+            _ensure_wallet(conn, user_id)
+            conn.execute("UPDATE wallets SET balance = balance + ? WHERE user_id = ?", (DAILY_AMOUNT, user_id))
+            conn.execute("INSERT OR REPLACE INTO daily_claims VALUES (?, ?)", (user_id, now))
+        return True, now + DAILY_COOLDOWN_SECONDS
+    finally:
+        conn.close()
+
+
 def get_or_create_player(user_id: int, username: str):
     conn = sqlite3.connect(DB_FILE)
     cur = conn.execute("SELECT user_id, username, elo, wins, losses FROM players WHERE user_id = ?", (user_id,))
@@ -396,7 +541,8 @@ def get_leaderboard(limit: int = 10):
     return rows
 
 
-def record_match(reported_by: int, map_name, winner_label: str, changes: list) -> int:
+def record_match(reported_by: int, map_name, winner_label: str, changes: list,
+                 size_changes: list = (), score: tuple = None) -> int:
     """Logs a reported match and its per-player ELO deltas so it can be rewound later. Returns match_id."""
     conn = sqlite3.connect(DB_FILE)
     cur = conn.execute(
@@ -404,6 +550,13 @@ def record_match(reported_by: int, map_name, winner_label: str, changes: list) -
         (datetime.now(timezone.utc).isoformat(), reported_by, map_name, winner_label),
     )
     match_id = cur.lastrowid
+    if score:
+        conn.execute("UPDATE matches SET score_a = ?, score_b = ? WHERE match_id = ?", (*score, match_id))
+    for c in size_changes:
+        conn.execute(
+            "INSERT INTO rating_changes (match_id, user_id, size, elo_before, elo_after, result) VALUES (?, ?, ?, ?, ?, ?)",
+            (match_id, c["user_id"], c["size"], c["elo_before"], c["elo_after"], c["result"]),
+        )
     for c in changes:
         conn.execute(
             "INSERT INTO match_players (match_id, user_id, username, elo_before, elo_after, result) VALUES (?, ?, ?, ?, ?, ?)",
@@ -447,6 +600,14 @@ def rewind_match(match_id: int):
         else:
             conn.execute("UPDATE players SET elo = ?, losses = MAX(losses - 1, 0) WHERE user_id = ?", (reverted_elo, user_id))
         results.append((username, current_elo, reverted_elo))
+    for user_id, size, before, after, result in conn.execute(
+        "SELECT user_id, size, elo_before, elo_after, result FROM rating_changes WHERE match_id = ?", (match_id,)
+    ).fetchall():
+        column = "wins" if result == "win" else "losses"
+        conn.execute(
+            f"UPDATE ratings SET elo = MAX(100, elo - ?), {column} = MAX({column} - 1, 0) WHERE user_id = ? AND size = ?",
+            (after - before, user_id, size),
+        )
     conn.execute("UPDATE matches SET undone = 1 WHERE match_id = ?", (match_id,))
     conn.commit()
     conn.close()
@@ -467,6 +628,14 @@ def snapshot_and_reset_season(label: str = None):
             "INSERT INTO season_results (season_id, user_id, username, final_elo, wins, losses, rank) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (season_id, user_id, username, elo_val, wins, losses, rank),
         )
+    for size in range(1, 7):
+        size_rows = conn.execute(
+            "SELECT p.username, r.elo, r.wins, r.losses FROM ratings r JOIN players p USING (user_id) "
+            "WHERE r.size = ? AND r.wins + r.losses > 0 ORDER BY r.elo DESC", (size,)
+        ).fetchall()
+        for rank, row in enumerate(size_rows, start=1):
+            conn.execute("INSERT INTO season_size_results VALUES (?, ?, ?, ?, ?, ?, ?)", (season_id, size, *row, rank))
+    conn.execute("DELETE FROM ratings")
     conn.execute("UPDATE players SET elo = ?, wins = 0, losses = 0", (STARTING_ELO,))
     conn.commit()
     conn.close()
@@ -618,7 +787,7 @@ def build_match_embed(size, team_a_data, team_b_data, chosen_map, rerolls=None):
     b_lines = "\n".join(f"<@{uid}> {elo}" for uid, _, elo in team_b_data)
 
     embed = discord.Embed(
-        title=f"🎮 {size}v{size} Match",
+        title=f"🎮 {len(team_a_data)}v{len(team_b_data)} Match",
         color=discord.Color.blurple(),
     )
 
@@ -817,8 +986,8 @@ class FixedMatchView(discord.ui.View):
 
 
 async def launch_fixed_match(channel, lobby: FixedMatchLobby):
-    team_a_data = [(uid, lobby.player_names.get(uid, str(uid)), get_or_create_player(uid, lobby.player_names.get(uid, str(uid)))["elo"]) for uid in lobby.team_a]
-    team_b_data = [(uid, lobby.player_names.get(uid, str(uid)), get_or_create_player(uid, lobby.player_names.get(uid, str(uid)))["elo"]) for uid in lobby.team_b]
+    team_a_data = [(uid, lobby.player_names.get(uid, str(uid)), get_size_rating(uid, lobby.player_names.get(uid, str(uid)), max(len(lobby.team_a), len(lobby.team_b)))["elo"]) for uid in lobby.team_a]
+    team_b_data = [(uid, lobby.player_names.get(uid, str(uid)), get_size_rating(uid, lobby.player_names.get(uid, str(uid)), max(len(lobby.team_a), len(lobby.team_b)))["elo"]) for uid in lobby.team_b]
 
     await post_match(channel, lobby, team_a_data, team_b_data)
 
@@ -901,7 +1070,7 @@ class EloMatchView(discord.ui.View):
             elif len(self.lobby.players) >= self.lobby.total_needed():
                 skipped.append(f"{member.display_name} didn't fit — lobby is full.")
             else:
-                p = get_or_create_player(member.id, member.display_name)
+                p = get_size_rating(member.id, member.display_name, self.lobby.size)
                 self.lobby.players.append({"user_id": member.id, "username": member.display_name, "elo": p["elo"]})
                 added += 1
 
@@ -965,6 +1134,10 @@ class EloMatchView(discord.ui.View):
 
     async def start_match(self, channel):
         self.lobby.started = True
+        # A lobby that starts short is rated as the size actually played.
+        size = (len(self.lobby.players) + 1) // 2
+        for p in self.lobby.players:
+            p["elo"] = get_size_rating(p["user_id"], p["username"], size)["elo"]
         team_a, team_b = balance_teams_by_elo(self.lobby.players)
 
         team_a_data = [(p["user_id"], p["username"], p["elo"]) for p in team_a]
@@ -1000,7 +1173,8 @@ async def post_match(channel, lobby, team_a_data, team_b_data, content=None):
 async def copy_match(channel, lineup, host_id: int, rebalance: bool = False):
     """Starts a new match from a saved lineup, using everyone's current ELO."""
     size, team_a, team_b = lineup
-    load = lambda team: [(uid, name, get_or_create_player(uid, name)["elo"]) for uid, name in team]
+    played = max(len(team_a), len(team_b))
+    load = lambda team: [(uid, name, get_size_rating(uid, name, played)["elo"]) for uid, name in team]
     team_a_data, team_b_data = load(team_a), load(team_b)
     if rebalance:
         players = [{"user_id": u, "username": n, "elo": e} for u, n, e in team_a_data + team_b_data]
@@ -1020,6 +1194,18 @@ class BetModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction):
         await self.view_ref.handle_bet(interaction, self.team, str(self.amount_input.value))
+
+
+class ForceWinModal(discord.ui.Modal, title="Force Win (first to 3)"):
+    score_a_input = discord.ui.TextInput(label="Team A score", placeholder="0-3", max_length=1)
+    score_b_input = discord.ui.TextInput(label="Team B score", placeholder="0-3", max_length=1)
+
+    def __init__(self, view):
+        super().__init__()
+        self.view_ref = view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.view_ref.handle_force_win(interaction, str(self.score_a_input.value), str(self.score_b_input.value))
 
 
 # ---------------------------------------------------------------------------
@@ -1218,23 +1404,65 @@ class MatchResultView(discord.ui.View):
     async def bet_b(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.open_bet(interaction, "B")
 
-    async def finalize(self, interaction: discord.Interaction, team_a_won: bool):
+    def _force_error(self, interaction: discord.Interaction):
+        if self.reported or self.cancelled:
+            return "This match is already closed."
+        if interaction.user.guild_permissions.manage_guild:
+            return None
+        if interaction.user.id != self.lobby.host_id:
+            return "Only the host or a moderator (Manage Server) can force a win."
+        if any(bet[0] == interaction.user.id for bet in get_bets(self.bet_key)):
+            return "You bet on this match, so a moderator has to force the win."
+        return None
+
+    @discord.ui.button(label="⚡ Force Win", style=discord.ButtonStyle.success, row=0)
+    async def force_win(self, interaction: discord.Interaction, button: discord.ui.Button):
+        error = self._force_error(interaction)
+        if error:
+            await interaction.response.send_message(error, ephemeral=True); return
+        await interaction.response.send_modal(ForceWinModal(self))
+
+    async def handle_force_win(self, interaction: discord.Interaction, raw_a: str, raw_b: str):
+        error = self._force_error(interaction)
+        valid = [str(n) for n in range(WIN_SCORE + 1)]
+        a, b = raw_a.strip(), raw_b.strip()
+        if not error and not (a in valid and b in valid and [a, b].count(str(WIN_SCORE)) == 1):
+            error = "Invalid score. One team needs exactly 3 and the other 0, 1 or 2 (e.g. 3 and 1)."
+        if error:
+            await interaction.response.send_message(error, ephemeral=True); return
+        await self.finalize(interaction, int(a) == WIN_SCORE, score=(int(a), int(b)))
+
+    async def finalize(self, interaction: discord.Interaction, team_a_won: bool, score: tuple = None):
         if self.reported or self.cancelled:
             await interaction.response.send_message("This match is already closed.", ephemeral=True); return
-        if not self.is_participant(interaction.user.id):
+        # A score is only passed by Force Win, which does its own permission check.
+        if score is None and not self.is_participant(interaction.user.id):
             await interaction.response.send_message("Only match participants can report.", ephemeral=True); return
         self.reported = True
         self.disable_match_buttons()
         changes = update_team_elo(self.team_a_tuples, self.team_b_tuples, team_a_won)
         winner_label = "🟦 Team A" if team_a_won else "🟥 Team B"
         map_name = self.lobby.map_choice["name"] if self.lobby.map_choice else "Unknown"
-        match_id = record_match(interaction.user.id, map_name, winner_label, changes)
+        size = max(len(self.team_a_tuples), len(self.team_b_tuples))
+        size_changes = update_size_elo(self.team_a_tuples, self.team_b_tuples, team_a_won, size)
+        match_id = record_match(interaction.user.id, map_name, winner_label, changes, size_changes, score)
         settle_bets(self.bet_key, "A" if team_a_won else "B", match_id)
-        lines = [f"**Winner: {winner_label}** on {map_name}", ""]
-        for c in changes:
-            diff = c["elo_after"] - c["elo_before"]
-            lines.append(f"{c['username']}: {c['elo_before']} → **{c['elo_after']}** ({'+' if diff >= 0 else ''}{diff})")
+        lines = [f"**Winner: {winner_label}** on {map_name}"]
+        if score:
+            lines.append(f"🟦 Team A **{score[0]} pts** — **{score[1]} pts** Team B 🟥")
+        overall = {c["user_id"]: c for c in changes}
+        fmt = lambda c: f"{c['elo_before']} → **{c['elo_after']}** ({c['elo_after'] - c['elo_before']:+})"
+        lines.append("")
+        for c in size_changes:
+            lines.append(f"{c['username']}: {size}v{size} {fmt(c)} · overall {fmt(overall[c['user_id']])}")
         bets = get_bets(self.bet_key)
+        winners = [uid for uid, _ in (self.team_a_tuples if team_a_won else self.team_b_tuples)]
+        lost_pool = sum(amount for _, _, amount, _, _, status in bets if status == "lost")
+        rewards = pay_match_rewards(match_id, winners, lost_pool)
+        lines += ["", "**🏆 Winner rewards**"]
+        for uid, (bonus, cut) in rewards.items():
+            extra = f" + ${cut:,} from losing bets" if cut else ""
+            lines.append(f"<@{uid}> +${bonus:,}{extra}")
         if bets:
             lines += ["", "**💰 Bets**"]
             for uid, team, amount, odds, payout, status in bets[:20]:
@@ -1342,6 +1570,17 @@ async def copymatch(interaction: discord.Interaction, lineup_id: int, rebalance:
     await copy_match(interaction.channel, lineup, interaction.user.id, rebalance)
 
 
+@bot.tree.command(name="daily", description="Claim your daily credits for betting.")
+async def daily(interaction: discord.Interaction):
+    uid = interaction.user.id
+    paid, next_time = claim_daily(uid, int(datetime.now(timezone.utc).timestamp()))
+    if not paid:
+        await interaction.response.send_message(f"Already claimed. Come back <t:{next_time}:R>.", ephemeral=True); return
+    await interaction.response.send_message(
+        f"💰 You claimed **${DAILY_AMOUNT:,}**. Balance: **${get_balance(uid):,}**. Next claim <t:{next_time}:R>."
+    )
+
+
 @bot.tree.command(name="balance", description="Check your betting money or someone else's.")
 async def balance(interaction: discord.Interaction, member: discord.Member = None):
     member = member or interaction.user
@@ -1358,10 +1597,18 @@ async def report(interaction: discord.Interaction, winner: discord.Member, loser
         {"user_id": winner.id, "username": winner.display_name, "elo_before": w_before, "elo_after": w_after, "result": "win"},
         {"user_id": loser.id, "username": loser.display_name, "elo_before": l_before, "elo_after": l_after, "result": "loss"},
     ]
-    match_id = record_match(interaction.user.id, None, winner.display_name, changes)
+    size_changes = update_size_elo([(winner.id, winner.display_name)], [(loser.id, loser.display_name)], True, 1)
+    match_id = record_match(interaction.user.id, None, winner.display_name, changes, size_changes)
     embed = discord.Embed(title="📊 Match Reported", color=discord.Color.gold())
     embed.add_field(name=f"🏆 {winner.display_name}", value=f"{w_before} → **{w_after}** (+{w_after - w_before})", inline=True)
     embed.add_field(name=f"💀 {loser.display_name}", value=f"{l_before} → **{l_after}** ({l_after - l_before})", inline=True)
+    pay_match_rewards(match_id, [winner.id])
+    embed.add_field(name="💰 Win bonus", value=f"{winner.display_name} +${WIN_BONUS:,}", inline=False)
+    embed.add_field(
+        name="1v1 ELO",
+        value="\n".join(f"{c['username']}: {c['elo_before']} → **{c['elo_after']}**" for c in size_changes),
+        inline=False,
+    )
     embed.set_footer(text=f"Match ID {match_id} — /rewindmatch match_id:{match_id} if this needs correcting.")
     await interaction.response.send_message(embed=embed)
 
@@ -1385,6 +1632,7 @@ async def rewindmatch(interaction: discord.Interaction, match_id: int):
         return
     changes = rewind_match(match_id)
     voided = void_match_bets(match_id)
+    reverse_match_rewards(match_id)
     lines = [f"**Match `{match_id}` rewound** — winner was `{winner}` on {map_name or '1v1'}", ""]
     for username, before, after in changes:
         diff = after - before
@@ -1425,9 +1673,17 @@ async def resetseason(interaction: discord.Interaction, label: str = None, confi
 
 
 @bot.tree.command(name="season", description="View a past season's final standings.")
-@app_commands.describe(season_id="The season number to look up")
-async def season(interaction: discord.Interaction, season_id: int):
+@app_commands.describe(season_id="The season number to look up", size="Match size (leave empty for overall)")
+@app_commands.choices(size=SIZE_CHOICES)
+async def season(interaction: discord.Interaction, season_id: int, size: app_commands.Choice[int] = None):
     info, rows = get_season_results(season_id)
+    if info is not None and size is not None:
+        conn = sqlite3.connect(DB_FILE)
+        rows = conn.execute(
+            "SELECT username, final_elo, wins, losses, rank FROM season_size_results "
+            "WHERE season_id = ? AND size = ? ORDER BY rank LIMIT 10", (season_id, size.value)
+        ).fetchall()
+        conn.close()
     if info is None:
         await interaction.response.send_message(f"No season `{season_id}` found.", ephemeral=True); return
     ended_at, label = info
@@ -1437,34 +1693,48 @@ async def season(interaction: discord.Interaction, season_id: int):
     for username, final_elo, wins, losses, rank in rows:
         medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"{rank}.")
         lines.append(f"{medal} **{username}** — {final_elo} ELO ({wins}W / {losses}L)")
-    title = f"🏁 Season {season_id} Final Standings" + (f" — {label}" if label else "")
+    title = f"🏁 Season {season_id} Final Standings" + (f" ({size.name})" if size else "") + (f" — {label}" if label else "")
     embed = discord.Embed(title=title, description="\n".join(lines), color=discord.Color.dark_purple())
     await interaction.response.send_message(embed=embed)
 
 
 @bot.tree.command(name="elo", description="Check your ELO or someone else's.")
-async def elo(interaction: discord.Interaction, member: discord.Member = None):
+@app_commands.describe(size="Match size (leave empty for overall)")
+@app_commands.choices(size=SIZE_CHOICES)
+async def elo(interaction: discord.Interaction, member: discord.Member = None, size: app_commands.Choice[int] = None):
     member = member or interaction.user
     p = get_or_create_player(member.id, member.display_name)
+    if size:
+        p = get_size_rating(member.id, member.display_name, size.value)
     wr = round(p["wins"] / (p["wins"] + p["losses"]) * 100) if (p["wins"] + p["losses"]) > 0 else 0
     embed = discord.Embed(title=f"{member.display_name}'s ELO", color=discord.Color.blue())
     embed.add_field(name="ELO", value=str(p["elo"]))
     embed.add_field(name="Wins", value=str(p["wins"]))
     embed.add_field(name="Losses", value=str(p["losses"]))
     embed.add_field(name="Win rate", value=f"{wr}%")
+    if size:
+        embed.title += f" ({size.name})"
+    else:
+        by_size = []
+        for n in range(1, 7):
+            r = get_size_rating(member.id, member.display_name, n)
+            by_size.append(f"{n}v{n}: **{r['elo']}** ({r['wins']}W / {r['losses']}L)")
+        embed.add_field(name="By match size", value="\n".join(by_size), inline=False)
     await interaction.response.send_message(embed=embed)
 
 
 @bot.tree.command(name="leaderboard", description="Show the top 10 ELO leaderboard.")
-async def leaderboard(interaction: discord.Interaction):
-    rows = get_leaderboard(10)
+@app_commands.describe(size="Match size (leave empty for overall)")
+@app_commands.choices(size=SIZE_CHOICES)
+async def leaderboard(interaction: discord.Interaction, size: app_commands.Choice[int] = None):
+    rows = get_size_leaderboard(size.value) if size else get_leaderboard(10)
     if not rows:
         await interaction.response.send_message("No players yet — finish a match first."); return
     lines = []
     for i, (username, elo_val, wins, losses) in enumerate(rows, start=1):
         medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"{i}.")
         lines.append(f"{medal} **{username}** — {elo_val} ELO ({wins}W / {losses}L)")
-    embed = discord.Embed(title="🏆 ELO Leaderboard", description="\n".join(lines), color=discord.Color.purple())
+    embed = discord.Embed(title="🏆 ELO Leaderboard" + (f" — {size.name}" if size else ""), description="\n".join(lines), color=discord.Color.purple())
     await interaction.response.send_message(embed=embed)
 
 
