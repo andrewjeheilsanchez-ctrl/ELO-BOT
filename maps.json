@@ -1,10 +1,10 @@
 {
   "maps": [
-    { "name": "Gold Map",  "image": "https://imgur.com/a/d4IEbI3.png" },
-    { "name": "Green Map", "image": "https://imgur.com/tfp2NRh.png" },
-    { "name": "Pink Map",  "image": "https://imgur.com/pxHqDbC.png" },
-    { "name": "Big Arena", "image": "https://imgur.com/o8AyIBf.png" },
-    { "name": "Cyan Arena", "image": "https://imgur.com/a/qPasyJ0.png" },
-    { "name": "Teal Arena", "image": "https://imgur.com/astUKph.png" }
+    { "name": "Gold Map",   "image": "https://i.imgur.com/d4IEbI3.png" },
+    { "name": "Green Map",  "image": "https://i.imgur.com/tfp2NRh.png" },
+    { "name": "Pink Map",   "image": "https://i.imgur.com/pxHqDbC.png" },
+    { "name": "Big Arena",  "image": "https://i.imgur.com/o8AyIBf.png" },
+    { "name": "Cyan Arena", "image": "https://i.imgur.com/qPasyJ0.png" },
+    { "name": "Teal Arena", "image": "https://i.imgur.com/astUKph.png" }
   ]
 }
