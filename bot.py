@@ -1,6 +1,8 @@
 import os
 import json
 import random
+from itertools import combinations
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -273,6 +275,30 @@ def update_size_elo(team_a, team_b, team_a_won: bool, size: int) -> list:
     return changes
 
 
+def give_elo(user_id: int, username: str, amount: int, size: int = None) -> list:
+    """
+    Adds (or with a negative amount, removes) ELO. With a size, only that size changes;
+    without one, overall and every size change. Returns (label, before, after) rows.
+    """
+    sizes = [size] if size else list(range(1, 7))
+    changes = []
+    if not size:
+        before = get_or_create_player(user_id, username)["elo"]
+        changes.append(["Overall", before, max(100, before + amount), None])
+    for n in sizes:
+        before = get_size_rating(user_id, username, n)["elo"]
+        changes.append([f"{n}v{n}", before, max(100, before + amount), n])
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        for _, _, after, n in changes:
+            if n is None:
+                conn.execute("UPDATE players SET elo = ? WHERE user_id = ?", (after, user_id))
+            else:
+                conn.execute("UPDATE ratings SET elo = ? WHERE user_id = ? AND size = ?", (after, user_id, n))
+    conn.close()
+    return [(label, before, after) for label, before, after, _ in changes]
+
+
 def get_size_leaderboard(size: int, limit: int = 10):
     """Only players who have played this size. limit=-1 returns everyone."""
     conn = sqlite3.connect(DB_FILE)
@@ -311,6 +337,13 @@ def get_lineup(lineup_id: int, guild_id):
     if row is None:
         return None
     return row[0], [tuple(p) for p in json.loads(row[1])], [tuple(p) for p in json.loads(row[2])]
+
+
+def latest_lineup_id(guild_id):
+    conn = sqlite3.connect(DB_FILE)
+    row = conn.execute("SELECT MAX(lineup_id) FROM lineups WHERE guild_id IS ?", (guild_id,)).fetchone()
+    conn.close()
+    return row[0]
 
 
 # ---------------------------------------------------------------------------
@@ -683,6 +716,25 @@ def get_season_results(season_id: int, limit: int = 10):
     ).fetchall()
     conn.close()
     return info, rows
+
+
+def random_balanced_teams(players: list, previous: set = frozenset(), tolerance: int = 25) -> tuple:
+    """
+    A random split among the fairest ones: average ELO gap within `tolerance` of the best possible.
+    players: list of (user_id, username, elo). previous: sets of user ids to avoid repeating.
+    """
+    size_a = (len(players) + 1) // 2
+    splits = []
+    for picked in combinations(range(len(players)), size_a):
+        team_a = [players[i] for i in picked]
+        team_b = [p for i, p in enumerate(players) if i not in picked]
+        gap = abs(sum(p[2] for p in team_a) / len(team_a) - sum(p[2] for p in team_b) / len(team_b))
+        splits.append((gap, team_a, team_b))
+    best = min(gap for gap, _, _ in splits)
+    fair = [s for s in splits if s[0] <= best + tolerance]
+    fresh = [s for s in fair if frozenset(p[0] for p in s[1]) not in previous]
+    _, team_a, team_b = random.choice(fresh or fair)
+    return team_a, team_b
 
 
 def balance_teams_by_elo(players: list) -> tuple:
@@ -1198,6 +1250,9 @@ async def post_match(channel, lobby, team_a_data, team_b_data, content=None):
     view = MatchResultView(lobby, team_a_tuples, team_b_tuples, team_a_data, team_b_data)
     guild = getattr(channel, "guild", None)
     view.lineup_id = save_lineup(guild.id if guild else None, lobby.size, team_a_tuples, team_b_tuples)
+    mentions = " ".join(f"<@{uid}>" for uid, _ in team_a_tuples + team_b_tuples)
+    command = f"```/elomatch players: {mentions}```"  # copy, paste, send
+    content = f"{content}\n{command}" if content else command
     view.message = await channel.send(content=content, embed=view.match_embed(), view=view)
     view.guild_id = guild.id if guild else None
     OPEN_MATCHES[:] = [v for v in OPEN_MATCHES if not (v.reported or v.cancelled)] + [view]
@@ -1675,10 +1730,53 @@ async def match_fixed(interaction: discord.Interaction, size: app_commands.Choic
 bot.tree.add_command(match_group)
 
 
-@bot.tree.command(name="elomatch", description="Pick players from a menu — teams auto-balance by ELO, map locks in 2 minutes.")
-@app_commands.describe(size="Players per team (1–6)")
+def parse_player_ids(text: str) -> list:
+    """User ids from pasted mentions, in order, without repeats. Any other text is ignored."""
+    return list(dict.fromkeys(int(x) for x in re.findall(r"<@!?(\d+)>", text)))
+
+
+async def start_pasted_match(interaction: discord.Interaction, text: str, size: int = None):
+    async def fail(message):
+        await interaction.response.send_message(message, ephemeral=True)
+
+    guild = interaction.guild
+    if guild is None:
+        return await fail("Use this in a server.")
+    members = []
+    for uid in parse_player_ids(text):
+        member = guild.get_member(uid)
+        if member is None or member.bot:
+            return await fail(f"<@{uid}> is a bot or isn't in this server.")
+        members.append(member)
+
+    needed = size * 2 if size else len(members)
+    if len(members) < max(needed, 2):
+        return await fail(f"Not enough players: got {len(members)}, need {max(needed, 2)}. Paste mentions like @name @name.")
+    if needed > 12:
+        return await fail("The biggest match is 6v6 (12 players). Add a size to pick from a larger group.")
+
+    picked = random.sample(members, needed)  # extra players sit out at random
+    team_size = (needed + 1) // 2
+    rated = [(m.id, m.display_name, get_size_rating(m.id, m.display_name, team_size)["elo"]) for m in picked]
+    team_a, team_b = random_balanced_teams(rated)
+
+    sitting = [m.display_name for m in members if m not in picked]
+    note = f" Sitting out: {', '.join(sitting)}." if sitting else ""
+    await interaction.response.send_message(f"🎲 Making teams.{note}", ephemeral=True)
+    await post_match(interaction.channel, CopiedLobby(team_size, interaction.user.id), team_a, team_b)
+
+
+@bot.tree.command(name="elomatch", description="Paste players for instant shuffled teams, or pick a size to use the menu.")
+@app_commands.describe(
+    size="Players per team (needed for the menu; optional with pasted players)",
+    players="Paste or type @mentions to start straight away",
+)
 @app_commands.choices(size=SIZE_CHOICES)
-async def elomatch(interaction: discord.Interaction, size: app_commands.Choice[int]):
+async def elomatch(interaction: discord.Interaction, size: app_commands.Choice[int] = None, players: str = None):
+    if players:
+        await start_pasted_match(interaction, players, size.value if size else None); return
+    if size is None:
+        await interaction.response.send_message("Choose a size, or paste @mentions into players.", ephemeral=True); return
     lobby = EloMatchLobby(size.value, interaction.user.id)
     view = EloMatchView(lobby)
     await interaction.response.send_message(embed=lobby.embed(), view=view)
@@ -1711,6 +1809,45 @@ async def daily(interaction: discord.Interaction):
     await interaction.response.send_message(
         f"💰 You claimed **${DAILY_AMOUNT:,}**. Balance: **${get_balance(uid):,}**. Next claim <t:{next_time}:R>."
     )
+
+
+@bot.tree.command(name="quickmatch", description="Same players, shuffled ELO-balanced teams — no menu needed.")
+@app_commands.describe(
+    size="Players per team (default: everyone from the lineup)",
+    lineup_id="Which group of players (default: the latest match)",
+    fully_random="Ignore ELO and split completely at random",
+)
+@app_commands.choices(size=SIZE_CHOICES)
+async def quickmatch(interaction: discord.Interaction, size: app_commands.Choice[int] = None,
+                     lineup_id: int = None, fully_random: bool = False):
+    guild = interaction.guild
+    if guild and lineup_id is None:
+        lineup_id = latest_lineup_id(guild.id)
+    lineup = get_lineup(lineup_id, guild.id) if guild and lineup_id is not None else None
+    if lineup is None:
+        await interaction.response.send_message("No earlier match found. Start one with /elomatch first.", ephemeral=True); return
+    _, team_a, team_b = lineup
+    players = [p for p in team_a + team_b if guild.get_member(p[0]) is not None]
+    needed = size.value * 2 if size else len(players)
+    if len(players) < max(needed, 2):
+        await interaction.response.send_message(
+            f"Lineup `{lineup_id}` only has {len(players)} player(s) still here — pick a smaller size or use /elomatch.",
+            ephemeral=True,
+        ); return
+
+    picked = random.sample(players, needed)  # extra players sit out at random
+    team_size = (needed + 1) // 2
+    rated = [(uid, name, get_size_rating(uid, name, team_size)["elo"]) for uid, name in picked]
+    if fully_random:
+        new_a, new_b = rated[:team_size], rated[team_size:]  # `picked` is already in random order
+    else:
+        previous = {frozenset(uid for uid, _ in team) for team in (team_a, team_b)}
+        new_a, new_b = random_balanced_teams(rated, previous)
+
+    sitting = [name for uid, name in players if (uid, name) not in picked]
+    note = f" Sitting out: {', '.join(sitting)}. Use lineup_id:{lineup_id} again to include them next time." if sitting else ""
+    await interaction.response.send_message(f"🎲 Shuffling lineup `{lineup_id}`.{note}", ephemeral=True)
+    await post_match(interaction.channel, CopiedLobby(team_size, interaction.user.id), new_a, new_b)
 
 
 @bot.tree.command(name="balance", description="Check your betting money or someone else's.")
@@ -1801,6 +1938,27 @@ async def setscore(interaction: discord.Interaction, match_id: int,
     await interaction.response.send_message(
         f"📝 Match `{match_id}` on {map_name or '1v1'}: **{winner}** won **{winner_score}-{loser_score}**."
     )
+
+
+@bot.tree.command(name="giveelo", description="Give or remove ELO (bot owner or moderator).")
+@app_commands.describe(
+    member="Whose ELO to change",
+    amount="ELO to add — use a negative number to remove",
+    size="Match size (leave empty to change overall and every size)",
+)
+@app_commands.choices(size=SIZE_CHOICES)
+async def giveelo(interaction: discord.Interaction, member: discord.Member,
+                  amount: app_commands.Range[int, -10000, 10000], size: app_commands.Choice[int] = None):
+    is_mod = interaction.guild is not None and interaction.user.guild_permissions.manage_guild
+    if not (is_mod or await bot.is_owner(interaction.user)):
+        await interaction.response.send_message("Only the bot owner or a moderator (Manage Server) can change ELO.", ephemeral=True); return
+    changes = give_elo(member.id, member.display_name, amount, size.value if size else None)
+    lines = [f"{label}: {before} → **{after}**" for label, before, after in changes]
+    embed = discord.Embed(
+        title=f"⚙️ ELO {amount:+} for {member.display_name}", description="\n".join(lines), color=discord.Color.blue()
+    )
+    embed.set_footer(text=f"Changed by {interaction.user.display_name}")
+    await interaction.response.send_message(embed=embed)
 
 
 @bot.tree.command(name="rewindmatch", description="Undo a match's ELO changes — for a miscalculated or wrongly reported result.")
