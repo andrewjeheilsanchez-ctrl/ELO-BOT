@@ -795,7 +795,7 @@ def build_match_embed(size, team_a_data, team_b_data, chosen_map, rerolls=None):
     embed.add_field(name="🟥 Team B", value=b_lines, inline=True)
 
     if rerolls:
-        embed.add_field(name="Rerolls", value="\n".join(rerolls), inline=True)
+        embed.add_field(name="Rerolls", value="\n".join(rerolls[-5:]), inline=True)  # last 5 only
     else:
         embed.add_field(name="​", value="​", inline=True)
 
@@ -1159,6 +1159,9 @@ class CopiedLobby:
         self.rerolls = []
 
 
+OPEN_MATCHES = []  # match views that can still be given a result, oldest first
+
+
 async def post_match(channel, lobby, team_a_data, team_b_data, content=None):
     """Picks a map, saves the lineup and posts the match message with all its buttons."""
     lobby.map_choice = lobby.current_map = pick_random_map()
@@ -1168,6 +1171,16 @@ async def post_match(channel, lobby, team_a_data, team_b_data, content=None):
     guild = getattr(channel, "guild", None)
     view.lineup_id = save_lineup(guild.id if guild else None, lobby.size, team_a_tuples, team_b_tuples)
     view.message = await channel.send(content=content, embed=view.match_embed(), view=view)
+    view.guild_id = guild.id if guild else None
+    OPEN_MATCHES[:] = [v for v in OPEN_MATCHES if not (v.reported or v.cancelled)] + [view]
+
+
+def find_open_match(guild_id, user_id: int):
+    """The newest match in this server that the player is in and that has no result yet."""
+    for view in reversed(OPEN_MATCHES):
+        if view.guild_id == guild_id and view.is_participant(user_id) and not (view.reported or view.cancelled):
+            return view
+    return None
 
 
 async def copy_match(channel, lineup, host_id: int, rebalance: bool = False):
@@ -1191,8 +1204,11 @@ class BetModal(discord.ui.Modal):
         super().__init__(title=f"Bet on Team {team}")
         self.view_ref = view
         self.team = team
+        self.bet_key = view.bet_key
 
     async def on_submit(self, interaction: discord.Interaction):
+        if self.bet_key != self.view_ref.bet_key:
+            await interaction.response.send_message("Teams were rerolled — press the bet button again.", ephemeral=True); return
         await self.view_ref.handle_bet(interaction, self.team, str(self.amount_input.value))
 
 
@@ -1239,11 +1255,7 @@ class MatchResultView(discord.ui.View):
         self.lineup_id = None
         self.rematched = False
         self.bet_key = uuid.uuid4().hex
-        self.bets_close = int(datetime.now(timezone.utc).timestamp()) + BET_WINDOW_SECONDS
-        avg = lambda team: sum(e for _, _, e in team) / len(team)
-        self.odds_a, self.odds_b = calculate_odds(avg(team_a_data), avg(team_b_data))
-        self.bet_a.label = f"💰 Bet Team A (x{self.odds_a:.2f})"
-        self.bet_b.label = f"💰 Bet Team B (x{self.odds_b:.2f})"
+        self._set_odds()
         self.rematch.disabled = True  # enabled once this match is reported or cancelled
 
     def disable_match_buttons(self):
@@ -1325,9 +1337,12 @@ class MatchResultView(discord.ui.View):
     @discord.ui.button(label="🔄 Reroll Map", style=discord.ButtonStyle.gray)
     async def reroll(self, interaction: discord.Interaction, button: discord.ui.Button):
         uid = interaction.user.id
-        if not self.is_participant(uid):
+        is_owner = await bot.is_owner(interaction.user)
+        if self.reported or self.cancelled:
+            await interaction.response.send_message("This match is already closed.", ephemeral=True); return
+        if not (is_owner or self.is_participant(uid)):
             await interaction.response.send_message("Only match participants can reroll.", ephemeral=True); return
-        if uid in self.reroll_used:
+        if not is_owner and uid in self.reroll_used:
             await interaction.response.send_message("You already used your reroll.", ephemeral=True); return
         self.reroll_used.add(uid)
         old_map = self.lobby.current_map["name"]
@@ -1339,6 +1354,49 @@ class MatchResultView(discord.ui.View):
             self.lobby.rerolls = []
         self.lobby.rerolls.append(f"@{name} skipped **{old_map}**")
         await interaction.response.edit_message(embed=self.match_embed(), view=self)
+
+    @discord.ui.button(label="🔀 Reroll Teams", style=discord.ButtonStyle.gray, row=2)
+    async def reroll_teams(self, interaction: discord.Interaction, button: discord.ui.Button):
+        is_owner = await bot.is_owner(interaction.user)
+        if not is_owner:
+            await interaction.response.send_message("Only the bot owner can reroll teams.", ephemeral=True); return
+        if self.reported or self.cancelled:
+            await interaction.response.send_message("This match is already closed.", ephemeral=True); return
+        refunded = self.shuffle_teams(interaction.guild.id if interaction.guild else None)
+        await interaction.response.edit_message(embed=self.match_embed(), view=self)
+        if refunded:
+            await interaction.followup.send(f"🔀 Teams rerolled — {refunded} bet(s) refunded. Betting has reopened.")
+
+    def shuffle_teams(self, guild_id) -> int:
+        """Random new split with the same team sizes. Returns how many bets were refunded."""
+        players = self.team_a_data + self.team_b_data
+        size_a = len(self.team_a_data)
+        ids = lambda team: frozenset(p[0] for p in team)
+        current = {ids(self.team_a_data), ids(self.team_b_data)}
+        for _ in range(100):
+            random.shuffle(players)
+            if ids(players[:size_a]) not in current:
+                break
+        else:  # 1v1: the only other option is swapping sides
+            players = self.team_b_data + self.team_a_data
+            size_a = len(self.team_b_data)
+        self.team_a_data, self.team_b_data = players[:size_a], players[size_a:]
+        self.team_a_tuples = [(uid, name) for uid, name, _ in self.team_a_data]
+        self.team_b_tuples = [(uid, name) for uid, name, _ in self.team_b_data]
+
+        # Old bets were on different teams: refund them and open a fresh betting round.
+        refunded = refund_open_bets(self.bet_key)
+        self.bet_key = uuid.uuid4().hex
+        self._set_odds()
+        self.lineup_id = save_lineup(guild_id, self.lobby.size, self.team_a_tuples, self.team_b_tuples)
+        return refunded
+
+    def _set_odds(self):
+        self.bets_close = int(datetime.now(timezone.utc).timestamp()) + BET_WINDOW_SECONDS
+        avg = lambda team: sum(e for _, _, e in team) / len(team)
+        self.odds_a, self.odds_b = calculate_odds(avg(self.team_a_data), avg(self.team_b_data))
+        self.bet_a.label = f"💰 Bet Team A (x{self.odds_a:.2f})"
+        self.bet_b.label = f"💰 Bet Team B (x{self.odds_b:.2f})"
 
     @discord.ui.button(label="🟦 Team A Won", style=discord.ButtonStyle.blurple)
     async def team_a_won(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1476,6 +1534,11 @@ class MatchResultView(discord.ui.View):
         # Force Win does its own permission check (host or moderator).
         if not forced and not self.is_participant(interaction.user.id):
             await interaction.response.send_message("Only match participants can report.", ephemeral=True); return
+        embed = self.apply_result(interaction.user.id, team_a_won, score)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    def apply_result(self, reported_by: int, team_a_won: bool, score: tuple = None) -> discord.Embed:
+        """Closes the match: updates ELO, settles bets, pays rewards. Returns the result embed."""
         self.reported = True
         self.disable_match_buttons()
         changes = update_team_elo(self.team_a_tuples, self.team_b_tuples, team_a_won)
@@ -1483,7 +1546,7 @@ class MatchResultView(discord.ui.View):
         map_name = self.lobby.map_choice["name"] if self.lobby.map_choice else "Unknown"
         size = max(len(self.team_a_tuples), len(self.team_b_tuples))
         size_changes = update_size_elo(self.team_a_tuples, self.team_b_tuples, team_a_won, size)
-        match_id = record_match(interaction.user.id, map_name, winner_label, changes, size_changes, score)
+        match_id = record_match(reported_by, map_name, winner_label, changes, size_changes, score)
         settle_bets(self.bet_key, "A" if team_a_won else "B", match_id)
         lines = [f"**Winner: {winner_label}** on {map_name}"]
         if score:
@@ -1513,7 +1576,7 @@ class MatchResultView(discord.ui.View):
             text=f"Match ID {match_id} — /rewindmatch match_id:{match_id} to correct. "
                  f"Lineup ID {self.lineup_id} — /copymatch to replay."
         )
-        await interaction.response.edit_message(embed=embed, view=self)
+        return embed
 
 
 # ---------------------------------------------------------------------------
@@ -1649,6 +1712,64 @@ async def report(interaction: discord.Interaction, winner: discord.Member, loser
     )
     embed.set_footer(text=f"Match ID {match_id} — /rewindmatch match_id:{match_id} if this needs correcting.")
     await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="forcewin", description="Force a win for a player's team in their open match (host or moderator).")
+@app_commands.describe(
+    player="Someone on the team that should win",
+    loser_score="Points the losing team got (winner gets 3)",
+)
+async def forcewin(interaction: discord.Interaction, player: discord.Member,
+                   loser_score: app_commands.Range[int, 0, 2] = 0):
+    view = find_open_match(interaction.guild.id, player.id) if interaction.guild else None
+    if view is None:
+        await interaction.response.send_message(f"{player.display_name} isn't in an open match.", ephemeral=True); return
+    error = view._force_error(interaction)
+    if error:
+        await interaction.response.send_message(error, ephemeral=True); return
+    team_a_won = player.id in [uid for uid, _ in view.team_a_tuples]
+    score = (WIN_SCORE, loser_score) if team_a_won else (loser_score, WIN_SCORE)
+    embed = view.apply_result(interaction.user.id, team_a_won, score)
+    await interaction.response.send_message(embed=embed)
+    try:
+        await view.message.edit(view=view)  # grey out the buttons on the original match message
+    except discord.HTTPException:
+        pass
+
+
+@bot.tree.command(name="setscore", description="Add or correct the score of a past match.")
+@app_commands.describe(
+    match_id="The match ID shown when the result was reported",
+    winner_score="Points the winning team got",
+    loser_score="Points the losing team got",
+)
+async def setscore(interaction: discord.Interaction, match_id: int,
+                   winner_score: app_commands.Range[int, 0, 99], loser_score: app_commands.Range[int, 0, 99]):
+    info = get_match_info(match_id)
+    if info is None:
+        await interaction.response.send_message(f"No match found with ID `{match_id}`.", ephemeral=True); return
+    reported_by, map_name, winner, undone = info
+    is_mod = interaction.guild is not None and interaction.user.guild_permissions.manage_guild
+    if not (interaction.user.id == reported_by or is_mod or await bot.is_owner(interaction.user)):
+        await interaction.response.send_message(
+            "Only the person who reported this match, a moderator or the bot owner can set its score.", ephemeral=True
+        ); return
+    if undone:
+        await interaction.response.send_message(f"Match `{match_id}` was rewound, so it can't be scored.", ephemeral=True); return
+    if winner_score <= loser_score:
+        await interaction.response.send_message(
+            "The winner's score must be higher. If the wrong team was recorded as winner, use /rewindmatch.", ephemeral=True
+        ); return
+    # Scores are stored as (Team A, Team B). A /report 1v1 stores the winner first.
+    team_b_won = winner == "🟥 Team B"
+    score = (loser_score, winner_score) if team_b_won else (winner_score, loser_score)
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        conn.execute("UPDATE matches SET score_a = ?, score_b = ? WHERE match_id = ?", (*score, match_id))
+    conn.close()
+    await interaction.response.send_message(
+        f"📝 Match `{match_id}` on {map_name or '1v1'}: **{winner}** won **{winner_score}-{loser_score}**."
+    )
 
 
 @bot.tree.command(name="rewindmatch", description="Undo a match's ELO changes — for a miscalculated or wrongly reported result.")
