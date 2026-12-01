@@ -1208,6 +1208,18 @@ class ForceWinModal(discord.ui.Modal, title="Force Win (first to 3)"):
         await self.view_ref.handle_force_win(interaction, str(self.score_a_input.value), str(self.score_b_input.value))
 
 
+class ReportScoreModal(discord.ui.Modal, title="Report Score"):
+    score_a_input = discord.ui.TextInput(label="Team A score", placeholder="e.g. 5", max_length=2)
+    score_b_input = discord.ui.TextInput(label="Team B score", placeholder="e.g. 1", max_length=2)
+
+    def __init__(self, view):
+        super().__init__()
+        self.view_ref = view
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.view_ref.handle_report_score(interaction, str(self.score_a_input.value), str(self.score_b_input.value))
+
+
 # ---------------------------------------------------------------------------
 # Match result view — with Reroll and Cancel buttons
 # ---------------------------------------------------------------------------
@@ -1404,6 +1416,31 @@ class MatchResultView(discord.ui.View):
     async def bet_b(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.open_bet(interaction, "B")
 
+    def _report_error(self, interaction: discord.Interaction):
+        if self.reported or self.cancelled:
+            return "This match is already closed."
+        if not self.is_participant(interaction.user.id):
+            return "Only match participants can report."
+        return None
+
+    @discord.ui.button(label="📝 Report Score", style=discord.ButtonStyle.secondary, row=2)
+    async def report_score(self, interaction: discord.Interaction, button: discord.ui.Button):
+        error = self._report_error(interaction)
+        if error:
+            await interaction.response.send_message(error, ephemeral=True); return
+        await interaction.response.send_modal(ReportScoreModal(self))
+
+    async def handle_report_score(self, interaction: discord.Interaction, raw_a: str, raw_b: str):
+        error = self._report_error(interaction)
+        a, b = raw_a.strip(), raw_b.strip()
+        if not error and not all(x.isascii() and x.isdigit() for x in (a, b)):
+            error = "Scores must be whole numbers, e.g. 5 and 1."
+        if not error and int(a) == int(b):
+            error = "Scores can't be tied — one team has to win."
+        if error:
+            await interaction.response.send_message(error, ephemeral=True); return
+        await self.finalize(interaction, int(a) > int(b), score=(int(a), int(b)))
+
     def _force_error(self, interaction: discord.Interaction):
         if self.reported or self.cancelled:
             return "This match is already closed."
@@ -1430,13 +1467,14 @@ class MatchResultView(discord.ui.View):
             error = "Invalid score. One team needs exactly 3 and the other 0, 1 or 2 (e.g. 3 and 1)."
         if error:
             await interaction.response.send_message(error, ephemeral=True); return
-        await self.finalize(interaction, int(a) == WIN_SCORE, score=(int(a), int(b)))
+        await self.finalize(interaction, int(a) == WIN_SCORE, score=(int(a), int(b)), forced=True)
 
-    async def finalize(self, interaction: discord.Interaction, team_a_won: bool, score: tuple = None):
+    async def finalize(self, interaction: discord.Interaction, team_a_won: bool, score: tuple = None,
+                       forced: bool = False):
         if self.reported or self.cancelled:
             await interaction.response.send_message("This match is already closed.", ephemeral=True); return
-        # A score is only passed by Force Win, which does its own permission check.
-        if score is None and not self.is_participant(interaction.user.id):
+        # Force Win does its own permission check (host or moderator).
+        if not forced and not self.is_participant(interaction.user.id):
             await interaction.response.send_message("Only match participants can report.", ephemeral=True); return
         self.reported = True
         self.disable_match_buttons()
