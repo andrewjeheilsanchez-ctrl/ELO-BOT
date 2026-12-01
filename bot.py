@@ -2,6 +2,7 @@ import os
 import json
 import random
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 
 import discord
@@ -17,6 +18,10 @@ VOTE_DURATION_SECONDS = 120
 ELOMATCH_DURATION_SECONDS = 120
 STARTING_ELO = 1000
 K_FACTOR = 32
+STARTING_BALANCE = 50_000
+BET_WINDOW_SECONDS = 180
+MIN_ODDS = 1.05
+MAX_ODDS = 10.0
 MAPS_FILE = os.path.join(os.path.dirname(__file__), "maps.json")
 DB_FILE = os.path.join(os.path.dirname(__file__), "elo.db")
 
@@ -36,16 +41,51 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 def load_maps():
     with open(MAPS_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)["maps"]
+        # A map listed twice would get double the chance, so keep one entry per name.
+        return list({m["name"]: m for m in json.load(f)["maps"]}.values())
 
 MAPS = load_maps()
 
-def pick_random_map() -> dict:
-    return random.choice(MAPS)
+# Map rotation: every map is picked once before any map can be picked again.
+# Used maps are stored in the database so a restart doesn't reset the rotation.
+
+def unused_maps() -> list:
+    conn = sqlite3.connect(DB_FILE)
+    used = {row[0] for row in conn.execute("SELECT name FROM used_maps")}
+    conn.close()
+    return [m for m in MAPS if m["name"] not in used]
+
+def mark_map_used(name: str):
+    new_cycle = not unused_maps()
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        if new_cycle:
+            conn.execute("DELETE FROM used_maps")
+        conn.execute("INSERT OR IGNORE INTO used_maps (name) VALUES (?)", (name,))
+    conn.close()
+
+def pick_random_map(exclude: str = None) -> dict:
+    """Picks from the maps not yet played this cycle. `exclude` stops a reroll giving the same map."""
+    pool = [m for m in unused_maps() if m["name"] != exclude]
+    if not pool:
+        conn = sqlite3.connect(DB_FILE)
+        with conn:
+            conn.execute("DELETE FROM used_maps")
+        conn.close()
+        pool = [m for m in MAPS if m["name"] != exclude] or MAPS
+    chosen = random.choice(pool)
+    mark_map_used(chosen["name"])
+    return chosen
 
 def pick_random_candidates(count: int = 3) -> list:
+    """Distinct maps for a vote, taken from the unplayed ones. Only the vote winner counts as played."""
     count = max(2, min(count, len(MAPS)))
-    return random.sample(MAPS, count)
+    fresh = unused_maps() or MAPS
+    chosen = random.sample(fresh, min(count, len(fresh)))
+    if len(chosen) < 2:  # a vote needs two options
+        others = [m for m in MAPS if m not in chosen]
+        chosen += random.sample(others, min(1, len(others)))
+    return chosen
 
 
 SIZE_CHOICES = [
@@ -111,8 +151,183 @@ def init_db():
             rank INTEGER NOT NULL
         )
     """)
+    conn.execute("CREATE TABLE IF NOT EXISTS used_maps (name TEXT PRIMARY KEY)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS lineups (
+            lineup_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER,
+            size INTEGER NOT NULL,
+            team_a TEXT NOT NULL,
+            team_b TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS wallets (
+            user_id INTEGER PRIMARY KEY,
+            balance INTEGER NOT NULL
+        )
+    """)
+    # status: open -> won / lost / refunded; won / lost -> voided if the match is rewound
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS bets (
+            bet_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            lineup_message_id TEXT NOT NULL,
+            match_id INTEGER,
+            user_id INTEGER NOT NULL,
+            team TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            odds REAL NOT NULL,
+            payout INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'open'
+        )
+    """)
     conn.commit()
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Saved lineups (for copying a match)
+# ---------------------------------------------------------------------------
+
+def save_lineup(guild_id, size: int, team_a: list, team_b: list) -> int:
+    """team_a / team_b: list of (user_id, username)."""
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        lineup_id = conn.execute(
+            "INSERT INTO lineups (guild_id, size, team_a, team_b) VALUES (?, ?, ?, ?)",
+            (guild_id, size, json.dumps(team_a), json.dumps(team_b)),
+        ).lastrowid
+    conn.close()
+    return lineup_id
+
+
+def get_lineup(lineup_id: int, guild_id):
+    """Returns (size, team_a, team_b) or None. Lineups are only visible in their own server."""
+    conn = sqlite3.connect(DB_FILE)
+    row = conn.execute(
+        "SELECT size, team_a, team_b FROM lineups WHERE lineup_id = ? AND guild_id IS ?", (lineup_id, guild_id)
+    ).fetchone()
+    conn.close()
+    if row is None:
+        return None
+    return row[0], [tuple(p) for p in json.loads(row[1])], [tuple(p) for p in json.loads(row[2])]
+
+
+# ---------------------------------------------------------------------------
+# Betting
+# ---------------------------------------------------------------------------
+
+def calculate_odds(avg_a: float, avg_b: float) -> tuple:
+    """
+    Decimal odds from the ELO win probability: the favourite pays less, the underdog more.
+    A winning bet returns amount * odds (this includes the original stake).
+    """
+    p_a = 1 / (1 + 10 ** ((avg_b - avg_a) / 400))
+    clamp = lambda p: round(min(MAX_ODDS, max(MIN_ODDS, 1 / p)), 2)
+    return clamp(p_a), clamp(1 - p_a)
+
+
+def _ensure_wallet(conn, user_id: int):
+    conn.execute("INSERT OR IGNORE INTO wallets (user_id, balance) VALUES (?, ?)", (user_id, STARTING_BALANCE))
+
+
+def get_balance(user_id: int) -> int:
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        _ensure_wallet(conn, user_id)
+        balance = conn.execute("SELECT balance FROM wallets WHERE user_id = ?", (user_id,)).fetchone()[0]
+    conn.close()
+    return balance
+
+
+def place_bet(bet_key: str, user_id: int, team: str, amount: int, odds: float):
+    """Takes the stake and records the bet in one transaction. Returns an error message, or None."""
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        with conn:
+            _ensure_wallet(conn, user_id)
+            if conn.execute(
+                "SELECT 1 FROM bets WHERE lineup_message_id = ? AND user_id = ?", (bet_key, user_id)
+            ).fetchone():
+                return "You already placed a bet on this match."
+            taken = conn.execute(
+                "UPDATE wallets SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                (amount, user_id, amount),
+            ).rowcount
+            if not taken:
+                return "You don't have enough money for that bet."
+            conn.execute(
+                "INSERT INTO bets (lineup_message_id, user_id, team, amount, odds) VALUES (?, ?, ?, ?, ?)",
+                (bet_key, user_id, team, amount, odds),
+            )
+        return None
+    finally:
+        conn.close()
+
+
+def get_bets(bet_key: str) -> list:
+    """Returns (user_id, team, amount, odds, payout, status) rows."""
+    conn = sqlite3.connect(DB_FILE)
+    rows = conn.execute(
+        "SELECT user_id, team, amount, odds, payout, status FROM bets WHERE lineup_message_id = ? ORDER BY bet_id",
+        (bet_key,),
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def settle_bets(bet_key: str, winning_team: str, match_id: int):
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        rows = conn.execute(
+            "SELECT bet_id, user_id, team, amount, odds FROM bets WHERE lineup_message_id = ? AND status = 'open'",
+            (bet_key,),
+        ).fetchall()
+        for bet_id, user_id, team, amount, odds in rows:
+            won = team == winning_team
+            payout = round(amount * odds) if won else 0
+            conn.execute("UPDATE wallets SET balance = balance + ? WHERE user_id = ?", (payout, user_id))
+            conn.execute(
+                "UPDATE bets SET status = ?, payout = ?, match_id = ? WHERE bet_id = ?",
+                ("won" if won else "lost", payout, match_id, bet_id),
+            )
+    conn.close()
+
+
+def refund_open_bets(bet_key: str = None) -> int:
+    """Returns stakes for one match, or for every unsettled bet if bet_key is None."""
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        query = "SELECT bet_id, user_id, amount FROM bets WHERE status = 'open'"
+        args = ()
+        if bet_key is not None:
+            query += " AND lineup_message_id = ?"
+            args = (bet_key,)
+        rows = conn.execute(query, args).fetchall()
+        for bet_id, user_id, amount in rows:
+            conn.execute("UPDATE wallets SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
+            conn.execute("UPDATE bets SET status = 'refunded' WHERE bet_id = ?", (bet_id,))
+    conn.close()
+    return len(rows)
+
+
+def void_match_bets(match_id: int) -> int:
+    """
+    Used by /rewindmatch: puts every bettor back as if they never bet.
+    A balance can go negative if winnings from a wrong result were already spent.
+    """
+    conn = sqlite3.connect(DB_FILE)
+    with conn:
+        rows = conn.execute(
+            "SELECT bet_id, user_id, amount, payout FROM bets WHERE match_id = ? AND status IN ('won', 'lost')",
+            (match_id,),
+        ).fetchall()
+        for bet_id, user_id, amount, payout in rows:
+            conn.execute("UPDATE wallets SET balance = balance + ? WHERE user_id = ?", (amount - payout, user_id))
+            conn.execute("UPDATE bets SET status = 'voided' WHERE bet_id = ?", (bet_id,))
+    conn.close()
+    return len(rows)
+
 
 def get_or_create_player(user_id: int, username: str):
     conn = sqlite3.connect(DB_FILE)
@@ -486,6 +701,7 @@ class MapVoteView(discord.ui.View):
         for item in self.children:
             item.disabled = True
         winner = self.resolve_winner()
+        mark_map_used(winner)
         tally = self.tally_text() if self.votes else "No votes — random pick."
         if self.message:
             try:
@@ -601,19 +817,10 @@ class FixedMatchView(discord.ui.View):
 
 
 async def launch_fixed_match(channel, lobby: FixedMatchLobby):
-    chosen = pick_random_map()
-    lobby.map_choice = chosen
-    lobby.current_map = chosen
-
     team_a_data = [(uid, lobby.player_names.get(uid, str(uid)), get_or_create_player(uid, lobby.player_names.get(uid, str(uid)))["elo"]) for uid in lobby.team_a]
     team_b_data = [(uid, lobby.player_names.get(uid, str(uid)), get_or_create_player(uid, lobby.player_names.get(uid, str(uid)))["elo"]) for uid in lobby.team_b]
 
-    embed = build_match_embed(lobby.size, team_a_data, team_b_data, chosen, lobby.rerolls or None)
-
-    team_a_tuples = [(uid, name) for uid, name, _ in team_a_data]
-    team_b_tuples = [(uid, name) for uid, name, _ in team_b_data]
-    result_view = MatchResultView(lobby, team_a_tuples, team_b_tuples, team_a_data, team_b_data)
-    await channel.send(embed=embed, view=result_view)
+    await post_match(channel, lobby, team_a_data, team_b_data)
 
 
 # ---------------------------------------------------------------------------
@@ -759,19 +966,60 @@ class EloMatchView(discord.ui.View):
     async def start_match(self, channel):
         self.lobby.started = True
         team_a, team_b = balance_teams_by_elo(self.lobby.players)
-        chosen = pick_random_map()
-        self.lobby.map_choice = chosen
-        self.lobby.current_map = chosen
 
         team_a_data = [(p["user_id"], p["username"], p["elo"]) for p in team_a]
         team_b_data = [(p["user_id"], p["username"], p["elo"]) for p in team_b]
 
-        embed = build_match_embed(self.lobby.size, team_a_data, team_b_data, chosen, None)
+        await post_match(channel, self.lobby, team_a_data, team_b_data, content="⚔️ Lobby locked — teams balanced by ELO.")
 
-        team_a_tuples = [(uid, name) for uid, name, _ in team_a_data]
-        team_b_tuples = [(uid, name) for uid, name, _ in team_b_data]
-        result_view = MatchResultView(self.lobby, team_a_tuples, team_b_tuples, team_a_data, team_b_data)
-        await channel.send(content="⚔️ Lobby locked — teams balanced by ELO.", embed=embed, view=result_view)
+
+# ---------------------------------------------------------------------------
+# Posting a match, copying a match, bet entry
+# ---------------------------------------------------------------------------
+
+class CopiedLobby:
+    def __init__(self, size: int, host_id: int):
+        self.size = size
+        self.host_id = host_id
+        self.map_choice = None
+        self.current_map = None
+        self.rerolls = []
+
+
+async def post_match(channel, lobby, team_a_data, team_b_data, content=None):
+    """Picks a map, saves the lineup and posts the match message with all its buttons."""
+    lobby.map_choice = lobby.current_map = pick_random_map()
+    team_a_tuples = [(uid, name) for uid, name, _ in team_a_data]
+    team_b_tuples = [(uid, name) for uid, name, _ in team_b_data]
+    view = MatchResultView(lobby, team_a_tuples, team_b_tuples, team_a_data, team_b_data)
+    guild = getattr(channel, "guild", None)
+    view.lineup_id = save_lineup(guild.id if guild else None, lobby.size, team_a_tuples, team_b_tuples)
+    view.message = await channel.send(content=content, embed=view.match_embed(), view=view)
+
+
+async def copy_match(channel, lineup, host_id: int, rebalance: bool = False):
+    """Starts a new match from a saved lineup, using everyone's current ELO."""
+    size, team_a, team_b = lineup
+    load = lambda team: [(uid, name, get_or_create_player(uid, name)["elo"]) for uid, name in team]
+    team_a_data, team_b_data = load(team_a), load(team_b)
+    if rebalance:
+        players = [{"user_id": u, "username": n, "elo": e} for u, n, e in team_a_data + team_b_data]
+        new_a, new_b = balance_teams_by_elo(players)
+        unpack = lambda team: [(p["user_id"], p["username"], p["elo"]) for p in team]
+        team_a_data, team_b_data = unpack(new_a), unpack(new_b)
+    await post_match(channel, CopiedLobby(size, host_id), team_a_data, team_b_data)
+
+
+class BetModal(discord.ui.Modal):
+    amount_input = discord.ui.TextInput(label="Amount to bet", placeholder="e.g. 5000", max_length=12)
+
+    def __init__(self, view, team: str):
+        super().__init__(title=f"Bet on Team {team}")
+        self.view_ref = view
+        self.team = team
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.view_ref.handle_bet(interaction, self.team, str(self.amount_input.value))
 
 
 # ---------------------------------------------------------------------------
@@ -789,12 +1037,89 @@ class MatchResultView(discord.ui.View):
         self.reported = False
         self.cancelled = False
         self.reroll_used = set()
+        self.message = None
+        self.lineup_id = None
+        self.rematched = False
+        self.bet_key = uuid.uuid4().hex
+        self.bets_close = int(datetime.now(timezone.utc).timestamp()) + BET_WINDOW_SECONDS
+        avg = lambda team: sum(e for _, _, e in team) / len(team)
+        self.odds_a, self.odds_b = calculate_odds(avg(team_a_data), avg(team_b_data))
+        self.bet_a.label = f"💰 Bet Team A (x{self.odds_a:.2f})"
+        self.bet_b.label = f"💰 Bet Team B (x{self.odds_b:.2f})"
+        self.rematch.disabled = True  # enabled once this match is reported or cancelled
 
     def disable_match_buttons(self):
-        """Disables everything except Return to General, which is needed after the match ends."""
+        """Closes the match, leaving Return to General and Rematch usable."""
         for item in self.children:
             if item is not self.return_to_general:
                 item.disabled = True
+        self.rematch.disabled = False
+
+    def match_embed(self):
+        embed = build_match_embed(
+            self.lobby.size, self.team_a_data, self.team_b_data, self.lobby.current_map, self.lobby.rerolls or None
+        )
+        bets = get_bets(self.bet_key)
+        total_a = sum(amount for _, team, amount, *_ in bets if team == "A")
+        total_b = sum(amount for _, team, amount, *_ in bets if team == "B")
+        embed.add_field(
+            name="💰 Betting",
+            value=(
+                f"Closes <t:{self.bets_close}:R>\n"
+                f"🟦 x{self.odds_a:.2f} · ${total_a:,} bet\n"
+                f"🟥 x{self.odds_b:.2f} · ${total_b:,} bet"
+            ),
+            inline=False,
+        )
+        embed.set_footer(text=f"Lineup ID {self.lineup_id} — /copymatch lineup_id:{self.lineup_id} to play it again.")
+        return embed
+
+    def _bet_error(self, uid: int, team: str):
+        if self.reported or self.cancelled:
+            return "This match is already closed."
+        if datetime.now(timezone.utc).timestamp() >= self.bets_close:
+            return "Betting has closed for this match."
+        own = self.team_a_tuples if team == "A" else self.team_b_tuples
+        if self.is_participant(uid) and uid not in [x[0] for x in own]:
+            return "Players can only bet on their own team."
+        return None
+
+    async def open_bet(self, interaction: discord.Interaction, team: str):
+        error = self._bet_error(interaction.user.id, team)
+        if error:
+            await interaction.response.send_message(error, ephemeral=True); return
+        await interaction.response.send_modal(BetModal(self, team))
+
+    async def handle_bet(self, interaction: discord.Interaction, team: str, raw_amount: str):
+        uid = interaction.user.id
+        # Checked again: the match may have ended while the box was open.
+        error = self._bet_error(uid, team)
+        cleaned = raw_amount.strip().replace(",", "").lstrip("$")
+        if not error and not (cleaned.isascii() and cleaned.isdigit() and int(cleaned) > 0):
+            error = "Enter a whole number above 0."
+        if not error:
+            amount = int(cleaned)
+            odds = self.odds_a if team == "A" else self.odds_b
+            error = place_bet(self.bet_key, uid, team, amount, odds)
+        if error:
+            await interaction.response.send_message(error, ephemeral=True); return
+        await interaction.response.edit_message(embed=self.match_embed(), view=self)
+        await interaction.followup.send(
+            f"Bet **${amount:,}** on Team {team} at x{odds:.2f}. A win returns **${round(amount * odds):,}**. "
+            f"Balance: ${get_balance(uid):,}.",
+            ephemeral=True,
+        )
+
+    async def on_timeout(self):
+        if self.reported or self.cancelled:
+            return
+        self.cancelled = True
+        refunded = refund_open_bets(self.bet_key)
+        if refunded and self.message:
+            try:
+                await self.message.reply(f"⌛ No result was reported in time — {refunded} bet(s) refunded.")
+            except discord.HTTPException:
+                pass
 
     def is_participant(self, uid):
         return uid in [x[0] for x in self.team_a_tuples] or uid in [x[0] for x in self.team_b_tuples]
@@ -808,16 +1133,14 @@ class MatchResultView(discord.ui.View):
             await interaction.response.send_message("You already used your reroll.", ephemeral=True); return
         self.reroll_used.add(uid)
         old_map = self.lobby.current_map["name"]
-        new_map = pick_random_map()
+        new_map = pick_random_map(exclude=old_map)
         self.lobby.current_map = new_map
         self.lobby.map_choice = new_map
         name = interaction.user.display_name
         if not hasattr(self.lobby, 'rerolls') or self.lobby.rerolls is None:
             self.lobby.rerolls = []
         self.lobby.rerolls.append(f"@{name} skipped **{old_map}**")
-        size = len(self.team_a_tuples)
-        embed = build_match_embed(size, self.team_a_data, self.team_b_data, new_map, self.lobby.rerolls)
-        await interaction.response.edit_message(embed=embed, view=self)
+        await interaction.response.edit_message(embed=self.match_embed(), view=self)
 
     @discord.ui.button(label="🟦 Team A Won", style=discord.ButtonStyle.blurple)
     async def team_a_won(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -842,15 +1165,25 @@ class MatchResultView(discord.ui.View):
     async def cancel_match(self, interaction: discord.Interaction, button: discord.ui.Button):
         if self.reported or self.cancelled:
             await interaction.response.send_message("This match is already closed.", ephemeral=True); return
-        if not self.is_participant(interaction.user.id):
-            await interaction.response.send_message("Only match participants can cancel.", ephemeral=True); return
+        if not (self.is_participant(interaction.user.id) or interaction.user.id == self.lobby.host_id
+                or interaction.user.guild_permissions.manage_guild):
+            await interaction.response.send_message("Only participants, the host or a moderator can cancel.", ephemeral=True); return
+        # With money on the line, a losing player must not be able to cancel to get a refund.
+        if get_bets(self.bet_key) and not (
+            interaction.user.id == self.lobby.host_id or interaction.user.guild_permissions.manage_guild
+        ):
+            await interaction.response.send_message(
+                "Bets are placed — only the host or a moderator (Manage Server) can cancel.", ephemeral=True
+            ); return
         self.cancelled = True
+        refund_open_bets(self.bet_key)
         self.disable_match_buttons()
         embed = discord.Embed(
             title="🛑 Match Cancelled",
-            description="No result was reported — ELO is unchanged.",
+            description="No result was reported — ELO is unchanged and any bets are refunded.",
             color=discord.Color.red(),
         )
+        embed.set_footer(text=f"Lineup ID {self.lineup_id} — /copymatch lineup_id:{self.lineup_id} to play it again.")
         await interaction.response.edit_message(embed=embed, view=self)
 
     @discord.ui.button(label="↩️ Return to General", style=discord.ButtonStyle.secondary, row=1)
@@ -865,6 +1198,26 @@ class MatchResultView(discord.ui.View):
             msg += "\n" + "\n".join(f"- {n}" for n in notes)
         await interaction.followup.send(msg, ephemeral=True)
 
+    @discord.ui.button(label="🔁 Rematch", style=discord.ButtonStyle.success, row=1)
+    async def rematch(self, interaction: discord.Interaction, button: discord.ui.Button):
+        uid = interaction.user.id
+        if not (self.is_participant(uid) or uid == self.lobby.host_id):
+            await interaction.response.send_message("Only match participants or the host can rematch.", ephemeral=True); return
+        if self.rematched or not (self.reported or self.cancelled):
+            await interaction.response.send_message("A rematch isn't available.", ephemeral=True); return
+        self.rematched = True  # set before any await so double clicks can't start two matches
+        button.disabled = True
+        await interaction.response.edit_message(view=self)
+        await copy_match(interaction.channel, (self.lobby.size, self.team_a_tuples, self.team_b_tuples), uid)
+
+    @discord.ui.button(label="💰 Bet Team A", style=discord.ButtonStyle.blurple, row=2)
+    async def bet_a(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.open_bet(interaction, "A")
+
+    @discord.ui.button(label="💰 Bet Team B", style=discord.ButtonStyle.red, row=2)
+    async def bet_b(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.open_bet(interaction, "B")
+
     async def finalize(self, interaction: discord.Interaction, team_a_won: bool):
         if self.reported or self.cancelled:
             await interaction.response.send_message("This match is already closed.", ephemeral=True); return
@@ -876,18 +1229,39 @@ class MatchResultView(discord.ui.View):
         winner_label = "🟦 Team A" if team_a_won else "🟥 Team B"
         map_name = self.lobby.map_choice["name"] if self.lobby.map_choice else "Unknown"
         match_id = record_match(interaction.user.id, map_name, winner_label, changes)
+        settle_bets(self.bet_key, "A" if team_a_won else "B", match_id)
         lines = [f"**Winner: {winner_label}** on {map_name}", ""]
         for c in changes:
             diff = c["elo_after"] - c["elo_before"]
             lines.append(f"{c['username']}: {c['elo_before']} → **{c['elo_after']}** ({'+' if diff >= 0 else ''}{diff})")
+        bets = get_bets(self.bet_key)
+        if bets:
+            lines += ["", "**💰 Bets**"]
+            for uid, team, amount, odds, payout, status in bets[:20]:
+                outcome = f"won **${payout - amount:,}**" if status == "won" else f"lost **${amount:,}**"
+                lines.append(f"<@{uid}> {outcome} (Team {team})")
+            if len(bets) > 20:
+                lines.append(f"…and {len(bets) - 20} more.")
         embed = discord.Embed(title="📊 Match Result", description="\n".join(lines), color=discord.Color.gold())
-        embed.set_footer(text=f"Match ID {match_id} — /rewindmatch match_id:{match_id} if this needs correcting.")
+        embed.set_footer(
+            text=f"Match ID {match_id} — /rewindmatch match_id:{match_id} to correct. "
+                 f"Lineup ID {self.lineup_id} — /copymatch to replay."
+        )
         await interaction.response.edit_message(embed=embed, view=self)
 
 
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
+
+@bot.event
+async def setup_hook():
+    # Runs once per launch. Match buttons don't survive a restart, so refund anything left open.
+    init_db()
+    refunded = refund_open_bets()
+    if refunded:
+        print(f"Refunded {refunded} unsettled bet(s) from before the restart.")
+
 
 @bot.event
 async def on_ready():
@@ -951,6 +1325,29 @@ async def elomatch(interaction: discord.Interaction, size: app_commands.Choice[i
     view.message = await interaction.original_response()
 
 
+@bot.tree.command(name="copymatch", description="Start a new match with the same players as an earlier one.")
+@app_commands.describe(
+    lineup_id="The Lineup ID shown under a match",
+    rebalance="Reshuffle the teams by current ELO (default: keep the same teams)",
+)
+async def copymatch(interaction: discord.Interaction, lineup_id: int, rebalance: bool = False):
+    guild = interaction.guild
+    lineup = get_lineup(lineup_id, guild.id) if guild else None
+    if lineup is None:
+        await interaction.response.send_message(f"No lineup `{lineup_id}` found in this server.", ephemeral=True); return
+    gone = [name for uid, name in lineup[1] + lineup[2] if guild.get_member(uid) is None]
+    if gone:
+        await interaction.response.send_message(f"Can't copy — no longer in the server: {', '.join(gone)}", ephemeral=True); return
+    await interaction.response.send_message(f"🔁 Copying lineup `{lineup_id}`...", ephemeral=True)
+    await copy_match(interaction.channel, lineup, interaction.user.id, rebalance)
+
+
+@bot.tree.command(name="balance", description="Check your betting money or someone else's.")
+async def balance(interaction: discord.Interaction, member: discord.Member = None):
+    member = member or interaction.user
+    await interaction.response.send_message(f"💰 {member.display_name} has **${get_balance(member.id):,}**.")
+
+
 @bot.tree.command(name="report", description="Report a 1v1 result to update ELO.")
 @app_commands.describe(winner="Player who won", loser="Player who lost")
 async def report(interaction: discord.Interaction, winner: discord.Member, loser: discord.Member):
@@ -987,10 +1384,13 @@ async def rewindmatch(interaction: discord.Interaction, match_id: int):
         )
         return
     changes = rewind_match(match_id)
+    voided = void_match_bets(match_id)
     lines = [f"**Match `{match_id}` rewound** — winner was `{winner}` on {map_name or '1v1'}", ""]
     for username, before, after in changes:
         diff = after - before
         lines.append(f"{username}: {before} → **{after}** ({'+' if diff >= 0 else ''}{diff})")
+    if voided:
+        lines += ["", f"💰 {voided} bet(s) voided and balances restored."]
     embed = discord.Embed(title="⏪ Match Rewound", description="\n".join(lines), color=discord.Color.dark_teal())
     await interaction.response.send_message(embed=embed)
 
