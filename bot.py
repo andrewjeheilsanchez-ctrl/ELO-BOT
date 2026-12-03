@@ -1916,6 +1916,20 @@ def _font(size: int, bold: bool = False):
         return ImageFont.load_default()
 
 
+def _text_size(draw, text, font):
+    try:
+        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+        return right - left, bottom - top, left, top
+    except AttributeError:  # very old Pillow
+        w, h = draw.textsize(text, font=font)
+        return w, h, 0, 0
+
+
+def _put_centered(draw, cx, cy, text, font, fill):
+    w, h, left, top = _text_size(draw, text, font)
+    draw.text((cx - w / 2 - left, cy - h / 2 - top), text, font=font, fill=fill)
+
+
 def render_bracket(bracket: Bracket) -> io.BytesIO:
     """
     Draws a two-sided bracket: the first half of the teams on the left, the second half on the right,
@@ -1961,9 +1975,9 @@ def render_bracket(bracket: Bracket) -> io.BytesIO:
     line = (235, 235, 240)
 
     def fit(text, f, max_w):
-        if f.getlength(text) <= max_w:
+        if _text_size(draw, text, f)[0] <= max_w:
             return text
-        while text and f.getlength(text + "…") > max_w:
+        while text and _text_size(draw, text + "…", f)[0] > max_w:
             text = text[:-1]
         return text + "…"
 
@@ -1971,14 +1985,14 @@ def render_bracket(bracket: Bracket) -> io.BytesIO:
         box = [x, cy - BAR_H / 2, x + BAR_W, cy + BAR_H / 2]
         if idx is None:
             draw.rounded_rectangle(box, radius=5, fill=(34, 35, 39), outline=(105, 108, 118))
-            draw.text((x + BAR_W / 2, cy), empty_label, font=font, fill=(120, 123, 132), anchor="mm")
+            _put_centered(draw, x + BAR_W / 2, cy, empty_label, font, (120, 123, 132))
             return
         lost = match is not None and match["winner"] is not None and match["winner"] != idx
         fill, text_color, f = ((255, 255, 255), (20, 20, 24), bold) if not lost else ((84, 86, 93), (168, 170, 176), font)
         if gold:
             fill, text_color, f = (255, 214, 10), (30, 24, 0), bold
         draw.rounded_rectangle(box, radius=5, fill=fill)
-        draw.text((x + BAR_W / 2, cy), fit(bracket.name(idx), f, BAR_W - 14), font=f, fill=text_color, anchor="mm")
+        _put_centered(draw, x + BAR_W / 2, cy, fit(bracket.name(idx), f, BAR_W - 14), f, text_color)
 
     def x_of(side, c):  # left edge of a bar in side column c
         return PAD + c * step if side == 0 else width - PAD - BAR_W - c * step
@@ -2011,10 +2025,10 @@ def render_bracket(bracket: Bracket) -> io.BytesIO:
     box = [cx, champ_y - BAR_H / 2 - 3, cx + BAR_W + 24, champ_y + BAR_H / 2 + 3]
     if champ is None:
         draw.rounded_rectangle(box, radius=6, fill=(34, 35, 39), outline=(105, 108, 118))
-        draw.text((mid_x, champ_y), "CHAMPION", font=font, fill=(120, 123, 132), anchor="mm")
+        _put_centered(draw, mid_x, champ_y, "CHAMPION", font, (120, 123, 132))
     else:
         draw.rounded_rectangle(box, radius=6, fill=(255, 214, 10))
-        draw.text((mid_x, champ_y), fit(bracket.name(champ), bold, BAR_W + 8), font=bold, fill=(30, 24, 0), anchor="mm")
+        _put_centered(draw, mid_x, champ_y, fit(bracket.name(champ), bold, BAR_W + 8), bold, (30, 24, 0))
     buf = io.BytesIO()
     img.save(buf, "PNG")
     buf.seek(0)
@@ -2072,12 +2086,15 @@ class BracketView(discord.ui.View):
 
     async def push(self, interaction: discord.Interaction, ended: bool = False):
         """Redraws the bracket image and buttons on the message."""
+        reason = None
         try:
             file = discord.File(render_bracket(self.bracket), filename="bracket.png")
-        except Exception as e:  # Pillow missing or a font problem: fall back to text
-            print(f"Bracket image failed ({e}); using text. Install it with: pip install pillow")
-            file = None
+        except Exception as e:  # Pillow missing or a drawing problem: fall back to text
+            file, reason = None, f"{type(e).__name__}: {e}"
+            print(f"Bracket image failed ({reason}). If Pillow is missing, run: python -m pip install pillow")
         embed = self.bracket.embed(self.size, ended, with_image=file is not None)
+        if reason:
+            embed.set_footer(text=f"⚠️ Image unavailable — {reason}"[:200] + "\nInstall with: python -m pip install pillow")
         await interaction.response.edit_message(embed=embed, view=self, attachments=[file] if file else [])
 
     async def on_win(self, interaction: discord.Interaction, value: str):
