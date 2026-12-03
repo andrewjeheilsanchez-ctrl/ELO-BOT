@@ -1917,24 +1917,48 @@ def _font(size: int, bold: bool = False):
 
 
 def render_bracket(bracket: Bracket) -> io.BytesIO:
-    """Draws the bracket as a PNG: one column per round, winners ticked, losers dimmed."""
-    from PIL import Image, ImageDraw
-    BOX_W, ROW_H, GAP_X, SLOT, TOP, PAD = 200, 24, 46, 64, 44, 16
+    """
+    Draws a two-sided bracket: the first half of the teams on the left, the second half on the right,
+    both feeding the finalists in the middle, with the champion underneath.
+    """
+    from PIL import Image, ImageDraw, ImageOps
+    BAR_W, BAR_H, GAP, SP, PAD, TOP, CENTER_GAP = 150, 26, 30, 36, 24, 24, 26
     rounds = bracket.rounds
-    n_rounds = len(rounds)
-    width = PAD * 2 + n_rounds * BOX_W + (n_rounds - 1) * GAP_X
-    height = TOP + len(rounds[0]) * SLOT + PAD
-    img = Image.new("RGB", (width, height), (32, 34, 37))
+    R = len(rounds)
+    side_cols = R - 1                          # columns on each side, not counting the finalist bars
+    step = BAR_W + GAP
+    width = 2 * PAD + 2 * side_cols * step + 2 * BAR_W + CENTER_GAP
+    col0_h = (len(rounds[0]) * SP) if R > 1 else SP
+
+    def half(c, side):  # matches of round c that belong to this side
+        rnd = rounds[c]
+        return rnd[side * (len(rnd) // 2):(side + 1) * (len(rnd) // 2)]
+
+    # slots[side][c] = [(team index or None, the match it plays in, "a"/"b")]
+    slots = [[[(m[k], m, k) for m in half(c, side) for k in ("a", "b")] for c in range(side_cols)] for side in (0, 1)]
+    ys = [TOP + (j + 0.5) * SP for j in range(len(slots[0][0]))] if side_cols else []
+    col_y = [ys]
+    for c in range(1, side_cols):
+        prev = col_y[-1]
+        col_y.append([(prev[2 * j] + prev[2 * j + 1]) / 2 for j in range(len(prev) // 2)])
+    final = rounds[-1][0]
+    if side_cols:
+        last = col_y[-1]
+        final_y = (last[0] + last[1]) / 2
+    else:
+        final_y = TOP + SP / 2
+    champ_y = final_y + 66
+    height = int(max(TOP + col0_h, champ_y + BAR_H) + PAD)
+
+    img = Image.new("RGB", (width, height), (24, 24, 27))
+    try:  # soft dark gradient, lighter in the middle
+        gradient = Image.radial_gradient("L").resize((width, height))
+        img = ImageOps.colorize(gradient, black=(62, 62, 66), white=(10, 10, 12)).convert("RGB")
+    except Exception:
+        pass
     draw = ImageDraw.Draw(img)
     font, bold = _font(13), _font(13, True)
-
-    centers = []
-    for r, rnd in enumerate(rounds):
-        if r == 0:
-            centers.append([TOP + i * SLOT + SLOT / 2 for i in range(len(rnd))])
-        else:
-            prev = centers[r - 1]
-            centers.append([(prev[2 * i] + prev[2 * i + 1]) / 2 for i in range(len(rnd))])
+    line = (235, 235, 240)
 
     def fit(text, f, max_w):
         if f.getlength(text) <= max_w:
@@ -1943,37 +1967,54 @@ def render_bracket(bracket: Bracket) -> io.BytesIO:
             text = text[:-1]
         return text + "…"
 
-    line = (95, 98, 108)
-    for r, rnd in enumerate(rounds):
-        x = PAD + r * (BOX_W + GAP_X)
-        draw.text((x, 16), round_name(r, n_rounds).replace("🏆 ", ""), font=bold, fill=(190, 192, 200))
-        for i, m in enumerate(rnd):
-            cy = centers[r][i]
-            top = cy - ROW_H
-            if r < n_rounds - 1:  # connector to the next round
-                mid = x + BOX_W + GAP_X // 2
-                ny = centers[r + 1][i // 2]
-                draw.line([(x + BOX_W, cy), (mid, cy), (mid, ny), (x + BOX_W + GAP_X, ny)], fill=line, width=2)
-            draw.rounded_rectangle([x, top, x + BOX_W, top + 2 * ROW_H], radius=4, fill=(52, 54, 60), outline=(82, 85, 94))
-            draw.line([(x, cy), (x + BOX_W, cy)], fill=(82, 85, 94))
-            for k, side in enumerate(("a", "b")):
-                idx = m[side]
-                ry = top + k * ROW_H
-                won = m["winner"] is not None and m["winner"] == idx
-                lost = m["winner"] is not None and idx is not None and m["winner"] != idx
-                if idx is None:
-                    text, color, f = ("BYE" if r == 0 else "TBD"), (112, 115, 124), font
-                else:
-                    text = bracket.name(idx)
-                    color = (255, 255, 255) if won else (128, 131, 140) if lost else (225, 226, 232)
-                    f = bold if won else font
-                    draw.text((x + 8, ry + ROW_H / 2), str(idx + 1), font=font, fill=(120, 123, 132), anchor="lm")
-                if won:
-                    draw.rounded_rectangle([x + 1, ry + 1, x + BOX_W - 1, ry + ROW_H - 1], radius=3, fill=(68, 71, 80))
-                    cx, cyk = x + BOX_W - 16, ry + ROW_H / 2
-                    draw.line([(cx - 5, cyk), (cx - 1, cyk + 4), (cx + 6, cyk - 5)], fill=(88, 214, 141), width=2)
-                    draw.text((x + 8, ry + ROW_H / 2), str(idx + 1), font=font, fill=(150, 153, 162), anchor="lm")
-                draw.text((x + 28, ry + ROW_H / 2), fit(text, f, BOX_W - 28 - 26), font=f, fill=color, anchor="lm")
+    def bar(x, cy, idx, match, empty_label, gold=False):
+        box = [x, cy - BAR_H / 2, x + BAR_W, cy + BAR_H / 2]
+        if idx is None:
+            draw.rounded_rectangle(box, radius=5, fill=(34, 35, 39), outline=(105, 108, 118))
+            draw.text((x + BAR_W / 2, cy), empty_label, font=font, fill=(120, 123, 132), anchor="mm")
+            return
+        lost = match is not None and match["winner"] is not None and match["winner"] != idx
+        fill, text_color, f = ((255, 255, 255), (20, 20, 24), bold) if not lost else ((84, 86, 93), (168, 170, 176), font)
+        if gold:
+            fill, text_color, f = (255, 214, 10), (30, 24, 0), bold
+        draw.rounded_rectangle(box, radius=5, fill=fill)
+        draw.text((x + BAR_W / 2, cy), fit(bracket.name(idx), f, BAR_W - 14), font=f, fill=text_color, anchor="mm")
+
+    def x_of(side, c):  # left edge of a bar in side column c
+        return PAD + c * step if side == 0 else width - PAD - BAR_W - c * step
+
+    for side in (0, 1):
+        for c in range(side_cols):
+            for j, (idx, match, _) in enumerate(slots[side][c]):
+                cy = col_y[c][j]
+                bar(x_of(side, c), cy, idx, match, "BYE" if c == 0 else "")
+                # connector: pair of bars -> the bar in the next column
+                if j % 2 == 0:
+                    nxt_y = (col_y[c][j] + col_y[c][j + 1]) / 2
+                    edge = x_of(side, c) + (BAR_W if side == 0 else 0)
+                    direction = 1 if side == 0 else -1
+                    mid = edge + direction * GAP / 2
+                    far = x_of(side, c + 1) + (0 if side == 0 else BAR_W)
+                    for y in (col_y[c][j], col_y[c][j + 1]):
+                        draw.line([(edge, y), (mid, y)], fill=line, width=2)
+                    draw.line([(mid, col_y[c][j]), (mid, col_y[c][j + 1])], fill=line, width=2)
+                    draw.line([(mid, nxt_y), (far, nxt_y)], fill=line, width=2)
+
+    left_x, right_x = x_of(0, side_cols), x_of(1, side_cols)
+    bar(left_x, final_y, final["a"], final, "TBD")
+    bar(right_x, final_y, final["b"], final, "TBD")
+    mid_x = width / 2
+    draw.line([(left_x + BAR_W, final_y), (right_x, final_y)], fill=line, width=2)
+    draw.line([(mid_x, final_y), (mid_x, champ_y - BAR_H / 2 - 3)], fill=line, width=2)
+    champ = bracket.champion()
+    cx = mid_x - (BAR_W + 24) / 2
+    box = [cx, champ_y - BAR_H / 2 - 3, cx + BAR_W + 24, champ_y + BAR_H / 2 + 3]
+    if champ is None:
+        draw.rounded_rectangle(box, radius=6, fill=(34, 35, 39), outline=(105, 108, 118))
+        draw.text((mid_x, champ_y), "CHAMPION", font=font, fill=(120, 123, 132), anchor="mm")
+    else:
+        draw.rounded_rectangle(box, radius=6, fill=(255, 214, 10))
+        draw.text((mid_x, champ_y), fit(bracket.name(champ), bold, BAR_W + 8), font=bold, fill=(30, 24, 0), anchor="mm")
     buf = io.BytesIO()
     img.save(buf, "PNG")
     buf.seek(0)
