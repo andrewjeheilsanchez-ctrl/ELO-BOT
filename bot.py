@@ -1783,6 +1783,307 @@ async def elomatch(interaction: discord.Interaction, size: app_commands.Choice[i
     view.message = await interaction.original_response()
 
 
+# ---------------------------------------------------------------------------
+# Tournament brackets (single elimination)
+# ---------------------------------------------------------------------------
+
+MAX_BRACKET_TEAMS = 16
+MAX_BRACKET_PLAYERS = 32
+
+
+def seed_order(size: int) -> list:
+    """Standard bracket seeding, e.g. 8 -> [1, 8, 4, 5, 2, 7, 3, 6]. Top seeds get the byes."""
+    order = [1]
+    while len(order) < size:
+        total = len(order) * 2 + 1
+        order = [x for seed in order for x in (seed, total - seed)]
+    return order
+
+
+def round_name(r: int, total_rounds: int) -> str:
+    left = total_rounds - r
+    return {1: "🏆 Final", 2: "Semifinals", 3: "Quarterfinals"}.get(left, f"Round {r + 1}")
+
+
+def make_teams(players: list, size: int) -> list:
+    """Chunks players (in order) into teams of `size`. Leftover players are not placed."""
+    teams, used = [], set()
+    for k in range(0, len(players) // size * size, size):
+        members = players[k:k + size]
+        base = f"Team {members[0][1]}"[:30]
+        name, n = base, 2
+        while name in used:
+            name, n = f"{base} {n}", n + 1
+        used.add(name)
+        teams.append({"name": name, "members": members})
+    return teams
+
+
+class Bracket:
+    def __init__(self, teams: list):
+        self.teams = teams
+        n = len(teams)
+        size = 1
+        while size < n:
+            size *= 2
+        slots = [None if seed > n else seed - 1 for seed in seed_order(size)]
+        self.rounds = [[{"a": slots[i], "b": slots[i + 1], "winner": None} for i in range(0, size, 2)]]
+        while len(self.rounds[-1]) > 1:
+            self.rounds.append([{"a": None, "b": None, "winner": None} for _ in range(len(self.rounds[-1]) // 2)])
+        self.history = []  # (round, match) in the order results were entered
+        for i, match in enumerate(self.rounds[0]):
+            if match["b"] is None:  # bye: the team moves on automatically
+                match["winner"] = match["a"]
+                self._send_winner(0, i)
+
+    def _send_winner(self, r: int, i: int):
+        if r + 1 < len(self.rounds):
+            self.rounds[r + 1][i // 2]["a" if i % 2 == 0 else "b"] = self.rounds[r][i]["winner"]
+
+    def ready(self) -> list:
+        return [(r, i, m) for r, rnd in enumerate(self.rounds) for i, m in enumerate(rnd)
+                if m["a"] is not None and m["b"] is not None and m["winner"] is None]
+
+    def report(self, r: int, i: int, team: int) -> bool:
+        m = self.rounds[r][i]
+        if m["winner"] is not None or m["a"] is None or m["b"] is None or team not in (m["a"], m["b"]):
+            return False
+        m["winner"] = team
+        self._send_winner(r, i)
+        self.history.append((r, i))
+        return True
+
+    def undo(self):
+        if not self.history:
+            return None
+        r, i = self.history.pop()
+        self.rounds[r][i]["winner"] = None
+        self._send_winner(r, i)
+        return r, i
+
+    def champion(self):
+        return self.rounds[-1][0]["winner"]
+
+    def name(self, idx, empty="TBD") -> str:
+        return self.teams[idx]["name"] if idx is not None else empty
+
+    def embed(self, size: int, ended: bool = False) -> discord.Embed:
+        champ = self.champion()
+        title = f"🏆 Bracket — {self.name(champ)} wins!" if champ is not None else f"🏁 {size}v{size} Bracket"
+        if ended and champ is None:
+            title += " (ended)"
+        embed = discord.Embed(title=title, color=discord.Color.gold() if champ is not None else discord.Color.blurple())
+        embed.description = "\n".join(
+            f"**{t['name']}** — " + " ".join(f"<@{uid}>" for uid, _ in t["members"]) for t in self.teams
+        )
+        for r, rnd in enumerate(self.rounds):
+            lines = []
+            for i, m in enumerate(rnd):
+                bye = r == 0 and m["b"] is None
+                a, b = self.name(m["a"]), self.name(m["b"], "BYE" if r == 0 else "TBD")
+                if bye:
+                    lines.append(f"`M{i + 1}` {a} — bye ➜")
+                elif m["winner"] is None:
+                    lines.append(f"`M{i + 1}` {a} vs {b}" + ("  ⏳" if m["a"] is not None and m["b"] is not None else ""))
+                else:
+                    won_a = m["winner"] == m["a"]
+                    lines.append(f"`M{i + 1}` " + (f"**{a}** ✅ vs ~~{b}~~" if won_a else f"~~{a}~~ vs **{b}** ✅"))
+            embed.add_field(name=round_name(r, len(self.rounds)), value="\n".join(lines), inline=False)
+        embed.set_footer(text="Pick a winner in the menu to move teams to the next round.")
+        return embed
+
+
+async def can_manage_bracket(interaction: discord.Interaction, host_id: int) -> bool:
+    user = interaction.user
+    return (
+        user.id == host_id
+        or (interaction.guild is not None and user.guild_permissions.manage_guild)
+        or await bot.is_owner(user)
+    )
+
+
+class BracketView(discord.ui.View):
+    def __init__(self, bracket: Bracket, host_id: int, size: int):
+        super().__init__(timeout=None)
+        self.bracket = bracket
+        self.host_id = host_id
+        self.size = size
+        self.ended = False
+        self.rebuild()
+
+    def rebuild(self):
+        self.clear_items()
+        b = self.bracket
+        ready = [] if self.ended else b.ready()
+        if ready:
+            options = []
+            for r, i, m in ready:
+                for side, other in (("a", "b"), ("b", "a")):
+                    options.append(discord.SelectOption(
+                        label=f"{b.name(m[side])} wins — {round_name(r, len(b.rounds))} M{i + 1}"[:100],
+                        value=f"{r}:{i}:{m[side]}",
+                        description=f"vs {b.name(m[other])}"[:100],
+                    ))
+            select = discord.ui.Select(placeholder="Pick the winner of a match...", options=options[:25], row=0)
+            select.callback = self.on_pick
+            self.add_item(select)
+        undo = discord.ui.Button(label="↩️ Undo last result", style=discord.ButtonStyle.secondary,
+                                 disabled=self.ended or not b.history, row=1)
+        undo.callback = self.on_undo
+        self.add_item(undo)
+        if not self.ended and b.champion() is None:
+            end = discord.ui.Button(label="🛑 End Bracket", style=discord.ButtonStyle.danger, row=1)
+            end.callback = self.on_end
+            self.add_item(end)
+
+    async def on_pick(self, interaction: discord.Interaction):
+        r, i, team = (int(x) for x in interaction.data["values"][0].split(":"))
+        match = self.bracket.rounds[r][i]
+        playing = {uid for idx in (match["a"], match["b"]) if idx is not None
+                   for uid, _ in self.bracket.teams[idx]["members"]}
+        if not (interaction.user.id in playing or await can_manage_bracket(interaction, self.host_id)):
+            await interaction.response.send_message(
+                "Only players in that match, the host or a moderator can report it.", ephemeral=True); return
+        if self.ended or not self.bracket.report(r, i, team):
+            await interaction.response.send_message("That match was already reported.", ephemeral=True); return
+        self.rebuild()
+        await interaction.response.edit_message(embed=self.bracket.embed(self.size), view=self)
+        champ = self.bracket.champion()
+        if champ is not None:
+            team_info = self.bracket.teams[champ]
+            await interaction.followup.send(
+                f"🏆 **{team_info['name']}** won the bracket! " + " ".join(f"<@{uid}>" for uid, _ in team_info["members"]))
+
+    async def on_undo(self, interaction: discord.Interaction):
+        if not await can_manage_bracket(interaction, self.host_id):
+            await interaction.response.send_message("Only the host or a moderator can undo.", ephemeral=True); return
+        self.bracket.undo()
+        self.rebuild()
+        await interaction.response.edit_message(embed=self.bracket.embed(self.size), view=self)
+
+    async def on_end(self, interaction: discord.Interaction):
+        if not await can_manage_bracket(interaction, self.host_id):
+            await interaction.response.send_message("Only the host or a moderator can end it.", ephemeral=True); return
+        self.ended = True
+        self.rebuild()
+        self.stop()
+        await interaction.response.edit_message(embed=self.bracket.embed(self.size, ended=True), view=self)
+
+
+class BracketLobbyView(discord.ui.View):
+    def __init__(self, size: int, host_id: int, players: list = None):
+        super().__init__(timeout=900)
+        self.size = size
+        self.host_id = host_id
+        self.players = list(players or [])  # (user_id, username), in the order they were added
+        self.message = None
+        self.locked = False
+
+    def embed(self) -> discord.Embed:
+        embed = discord.Embed(title=f"🏁 {self.size}v{self.size} Bracket — setup", color=discord.Color.dark_gold())
+        teams = make_teams(self.players, self.size)
+        placed = len(teams) * self.size
+        lines = [f"**{t['name']}** — " + " ".join(f"<@{uid}>" for uid, _ in t["members"]) for t in teams]
+        extra = self.players[placed:]
+        if extra:
+            lines.append(f"_Waiting for {self.size - len(extra)} more to complete a team:_ "
+                         + " ".join(f"<@{uid}>" for uid, _ in extra))
+        embed.description = "\n".join(lines) or "_No players yet — pick them from the menu below._"
+        embed.add_field(
+            name="Status",
+            value=f"{len(self.players)} players · {len(teams)} team(s) (need 2–{MAX_BRACKET_TEAMS} teams)",
+            inline=False,
+        )
+        embed.set_footer(text="Teams follow the order players were added. Use Randomize to shuffle, then Lock.")
+        return embed
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if await can_manage_bracket(interaction, self.host_id):
+            return True
+        await interaction.response.send_message("Only the host or a moderator can set up this bracket.", ephemeral=True)
+        return False
+
+    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="➕ Select players to add...",
+                       min_values=1, max_values=25, row=0)
+    async def add_players(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
+        skipped = []
+        for member in select.values:
+            have = {uid for uid, _ in self.players}
+            if member.bot:
+                skipped.append(f"{member.display_name} is a bot.")
+            elif not isinstance(member, discord.Member):
+                skipped.append(f"{member.display_name} isn't in this server.")
+            elif member.id in have:
+                skipped.append(f"{member.display_name} is already added.")
+            elif len(self.players) >= MAX_BRACKET_PLAYERS:
+                skipped.append(f"{member.display_name} didn't fit — the limit is {MAX_BRACKET_PLAYERS} players.")
+            else:
+                self.players.append((member.id, member.display_name))
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+        if skipped:
+            await interaction.followup.send("\n".join(f"- {t}" for t in skipped), ephemeral=True)
+
+    @discord.ui.button(label="🎲 Randomize Teams", style=discord.ButtonStyle.blurple, row=1)
+    async def randomize(self, interaction: discord.Interaction, button: discord.ui.Button):
+        random.shuffle(self.players)
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="🔒 Lock Bracket", style=discord.ButtonStyle.green, row=1)
+    async def lock(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.locked:
+            await interaction.response.send_message("Already locked.", ephemeral=True); return
+        teams = make_teams(self.players, self.size)
+        if len(self.players) % self.size:
+            await interaction.response.send_message(
+                f"{len(self.players)} players doesn't split into {self.size}v{self.size} teams — add or remove players "
+                f"so the count is a multiple of {self.size}.", ephemeral=True); return
+        if not 2 <= len(teams) <= MAX_BRACKET_TEAMS:
+            await interaction.response.send_message(
+                f"A bracket needs 2–{MAX_BRACKET_TEAMS} teams (you have {len(teams)}).", ephemeral=True); return
+        self.locked = True  # before any await, so a double click can't start two brackets
+        self.stop()
+        view = BracketView(Bracket(teams), self.host_id, self.size)
+        await interaction.response.edit_message(embed=view.bracket.embed(self.size), view=view)
+
+    @discord.ui.button(label="🧹 Clear Players", style=discord.ButtonStyle.gray, row=1)
+    async def clear(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.players.clear()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="🛑 Cancel", style=discord.ButtonStyle.danger, row=1)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.locked = True
+        self.stop()
+        embed = discord.Embed(title="🛑 Bracket cancelled", color=discord.Color.red())
+        await interaction.response.edit_message(embed=embed, view=None)
+
+    async def on_timeout(self):
+        if self.locked or not self.message:
+            return
+        for item in self.children:
+            item.disabled = True
+        try:
+            await self.message.edit(view=self)
+        except discord.HTTPException:
+            pass
+
+
+@bot.tree.command(name="bracket", description="Run a single-elimination tournament with 2v2, 3v3... teams.")
+@app_commands.describe(size="Players per team", players="Optional: paste @mentions to start with those players")
+@app_commands.choices(size=SIZE_CHOICES)
+async def bracket_command(interaction: discord.Interaction, size: app_commands.Choice[int], players: str = None):
+    if interaction.guild is None:
+        await interaction.response.send_message("Use this in a server.", ephemeral=True); return
+    start = []
+    for uid in parse_player_ids(players or ""):
+        member = interaction.guild.get_member(uid)
+        if member is not None and not member.bot:
+            start.append((member.id, member.display_name))
+    view = BracketLobbyView(size.value, interaction.user.id, start[:MAX_BRACKET_PLAYERS])
+    await interaction.response.send_message(embed=view.embed(), view=view)
+    view.message = await interaction.original_response()
+
+
 @bot.tree.command(name="copymatch", description="Start a new match with the same players as an earlier one.")
 @app_commands.describe(
     lineup_id="The Lineup ID shown under a match",
